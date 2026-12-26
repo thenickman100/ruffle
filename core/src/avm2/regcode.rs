@@ -8,16 +8,20 @@
 //! run by the regular interpreter handlers on that same frame (`Ins::Gen`).
 
 mod compile;
+mod inline;
 mod run;
 
 use crate::avm2::activation::Activation;
 use crate::avm2::class::Class;
 use crate::avm2::method::NativeMethodImpl;
+use crate::avm2::object::TObject;
+use crate::avm2::op::Op;
 use crate::avm2::scope::ScopeChain;
 use crate::avm2::script::Script;
 use crate::avm2::value::Value;
 
 use gc_arena::Collect;
+use std::cell::Cell;
 
 pub use compile::compile;
 
@@ -413,6 +417,26 @@ enum Ins {
         args: u8,
         native: u16,
     },
+    /// Creates an instance of the class that's the constant `k`.
+    Alloc {
+        d: Reg,
+        k: u16,
+    },
+    /// Puts the inlined method `call` on the call stack.
+    PushCall {
+        call: u16,
+    },
+    PopCall,
+    /// Throws if `a` is null.
+    NullCheck {
+        a: Reg,
+    },
+    /// Jumps if a call on `a` wouldn't run the inlined method `call`.
+    Guard {
+        a: Reg,
+        call: u16,
+        t: u32,
+    },
     Globals {
         d: Reg,
         script: u16,
@@ -466,6 +490,19 @@ pub struct RegCode<'gc> {
     /// The scope chain and the classes of its values that the code relies on.
     outer: ScopeChain<'gc>,
     outer_classes: Box<[(usize, Class<'gc>)]>,
+    /// Whether the code relies on the exact scope chain.
+    uses_fixed_outer: bool,
+    /// The number of calls until the method gets optimized further.
+    #[collect(require_static)]
+    calls_left: Cell<u32>,
+    /// The calls that are inlined.
+    calls: Box<[inline::Call<'gc>]>,
+    /// Whether any of them have to be on the call stack.
+    pushes_calls: bool,
+    /// The ops for `Ins::Gen`.
+    ops: Box<[Op<'gc>]>,
+    /// The method's steps, if it can be inlined.
+    body: Option<Box<inline::Body<'gc>>>,
 }
 
 struct SwitchTable {
@@ -505,6 +542,29 @@ impl Kind {
 }
 
 impl<'gc> RegCode<'gc> {
+    /// Whether a call on this object would run the method that's inlined.
+    #[inline(never)]
+    fn is_inlined(&self, receiver: Value<'gc>, call: u16) -> bool {
+        let Value::Object(object) = receiver else {
+            return false;
+        };
+        let call = &self.calls[call as usize];
+        let method = object.vtable().get_full_method(call.index as usize);
+        method.is_some_and(|m| {
+            m.method == call.method && call.outer.is_none_or(|outer| m.scope().ptr_eq(outer))
+        })
+    }
+
+    pub fn frame_size(&self) -> usize {
+        self.first_const
+    }
+
+    /// Whether a stack frame is large enough. It might not be if the code was
+    /// replaced after the frame was created.
+    pub fn fits(&self, frame: &[Cell<Value<'gc>>]) -> bool {
+        frame.len() >= self.first_const
+    }
+
     /// Whether `Activation::call_regcode` can be used with these arguments.
     pub fn accepts(
         &self,
@@ -527,9 +587,11 @@ impl<'gc> RegCode<'gc> {
         activation: &mut Activation<'_, 'gc>,
         outer: ScopeChain<'gc>,
     ) -> bool {
-        self.outer_classes.is_empty()
-            || outer.ptr_eq(self.outer)
-            || self.outer_classes.iter().all(|&(index, class)| {
+        if outer.ptr_eq(self.outer) {
+            return true;
+        }
+        !self.uses_fixed_outer
+            && self.outer_classes.iter().all(|&(index, class)| {
                 outer
                     .get(index)
                     .is_some_and(|scope| scope.values().instance_class(activation) == class)
@@ -578,7 +640,8 @@ impl Ins {
             | Ins::JEqI { t, .. }
             | Ins::JB { t, .. }
             | Ins::JV { t, .. }
-            | Ins::JNull { t, .. } => Some(t),
+            | Ins::JNull { t, .. }
+            | Ins::Guard { t, .. } => Some(t),
             _ => None,
         }
     }

@@ -1,6 +1,6 @@
 //! The execution of register code.
 
-use super::{Ins, Kind, Reg, RegCode};
+use super::{Ins, Kind, Reg, RegCode, compile};
 use crate::avm2::activation::Activation;
 use crate::avm2::error::{Error, make_null_or_undefined_error};
 use crate::avm2::function::FunctionArgs;
@@ -9,6 +9,7 @@ use crate::avm2::method::Method;
 use crate::avm2::object::{ClassObject, Object, TObject};
 use crate::avm2::op::Op;
 use crate::avm2::scope::ScopeChain;
+use crate::avm2::stack::StackFrame;
 use crate::avm2::value::Value;
 use crate::ecma_conversions::f64_to_wrapping_i32;
 
@@ -19,29 +20,48 @@ impl<'gc> Activation<'_, 'gc> {
     pub fn run_regcode(
         &mut self,
         method: Method<'gc>,
-        ops: &[Op<'gc>],
+        rc: &RegCode<'gc>,
+        frame: &[Cell<Value<'gc>>],
+    ) -> Result<Value<'gc>, Error<'gc>> {
+        if !rc.pushes_calls {
+            return self.run_regcode_inner(method, rc, frame);
+        }
+        // An error can leave inlined methods on the call stack.
+        let calls = self.avm2().call_stack().borrow().len();
+        let result = self.run_regcode_inner(method, rc, frame);
+        if result.is_err() {
+            let mc = self.gc();
+            self.avm2().call_stack().borrow_mut(mc).truncate(calls);
+        }
+        result
+    }
+
+    fn run_regcode_inner(
+        &mut self,
+        method: Method<'gc>,
         rc: &RegCode<'gc>,
         frame: &[Cell<Value<'gc>>],
     ) -> Result<Value<'gc>, Error<'gc>> {
         // Use the smallest register file that fits.
         match rc.first_const + rc.num_consts.len() {
-            0..=16 => self.run_regcode_sized::<16>(method, ops, rc, frame),
-            17..=32 => self.run_regcode_sized::<32>(method, ops, rc, frame),
-            33..=64 => self.run_regcode_sized::<64>(method, ops, rc, frame),
-            _ => self.run_regcode_sized::<256>(method, ops, rc, frame),
+            0..=16 => self.run_regcode_sized::<16>(method, rc, frame),
+            17..=32 => self.run_regcode_sized::<32>(method, rc, frame),
+            33..=64 => self.run_regcode_sized::<64>(method, rc, frame),
+            65..=128 => self.run_regcode_sized::<128>(method, rc, frame),
+            _ => self.run_regcode_sized::<256>(method, rc, frame),
         }
     }
 
     fn run_regcode_sized<const N: usize>(
         &mut self,
         method: Method<'gc>,
-        ops: &[Op<'gc>],
         rc: &RegCode<'gc>,
         frame: &[Cell<Value<'gc>>],
     ) -> Result<Value<'gc>, Error<'gc>> {
         let mut regs = [0u64; N];
         regs[rc.first_const..rc.first_const + rc.num_consts.len()].copy_from_slice(&rc.num_consts);
         let code = &*rc.code;
+        let ops = &*rc.ops;
         let mut pc = 0;
 
         // Masking the index removes the bounds check.
@@ -84,7 +104,7 @@ impl<'gc> Activation<'_, 'gc> {
             ($value:expr) => {
                 match $value {
                     Value::Object(object) => object,
-                    value => return Err(self.slot_on_null(value)),
+                    value => return Err(self.slot_on_null(rc, pc, value)),
                 }
             };
         }
@@ -291,6 +311,20 @@ impl<'gc> Activation<'_, 'gc> {
                 Ins::SubLd2 { d, a, o, s, s2 } => set_n!(d, n!(a) - ld2!(o, s, s2)),
                 Ins::MulLd2 { d, a, o, s, s2 } => set_n!(d, n!(a) * ld2!(o, s, s2)),
 
+                Ins::Alloc { d, k } => v!(d).set(self.alloc(rc.val_consts[k as usize])?),
+                Ins::PushCall { call } => self.push_inlined(rc, call),
+                Ins::PopCall => self.pop_inlined(),
+                Ins::NullCheck { a } => {
+                    let value = v!(a).get();
+                    if matches!(value, Value::Null | Value::Undefined) {
+                        return Err(self.slot_on_null(rc, pc, value));
+                    }
+                }
+                Ins::Guard { a, call, t } => {
+                    if !rc.is_inlined(v!(a).get(), call) {
+                        jump!(t)
+                    }
+                }
                 Ins::CallMethod { a, args, index } => {
                     let first = a as usize + 1;
                     let args = FunctionArgs::from_cell_slice(&frame[first..first + args as usize]);
@@ -350,6 +384,24 @@ impl<'gc> Activation<'_, 'gc> {
         }
     }
 
+    #[inline(never)]
+    fn alloc(&mut self, class: Value<'gc>) -> Result<Value<'gc>, Error<'gc>> {
+        let class = class.as_object().and_then(|o| o.as_class_object());
+        let class = class.expect("Constructors belong to a class");
+        Ok(class.instance_allocator()(class, self)?.into())
+    }
+
+    #[inline(never)]
+    fn push_inlined(&mut self, rc: &RegCode<'gc>, call: u16) {
+        let method = rc.calls[call as usize].method;
+        self.context.avm2.push_call(self.gc(), method);
+    }
+
+    #[inline(never)]
+    fn pop_inlined(&mut self) {
+        self.context.avm2.pop_call(self.gc());
+    }
+
     /// Gets an element using the regular `GetPropertyFast` op.
     #[inline(never)]
     #[expect(clippy::too_many_arguments)]
@@ -376,14 +428,24 @@ impl<'gc> Activation<'_, 'gc> {
     pub fn call_regcode(
         &mut self,
         method: Method<'gc>,
-        rc: &RegCode<'gc>,
+        rc: &'gc RegCode<'gc>,
         scope: ScopeChain<'gc>,
         receiver: Value<'gc>,
         superclass: Option<ClassObject<'gc>>,
         args: FunctionArgs<'_, 'gc>,
     ) -> Result<Value<'gc>, Error<'gc>> {
+        let calls_left = rc.calls_left.get();
+        let rc = if calls_left == 1 {
+            self.optimize(method, rc, scope)
+        } else {
+            if calls_left != 0 {
+                rc.calls_left.set(calls_left - 1);
+            }
+            rc
+        };
+
         let stack = self.context.avm2.stack;
-        let frame = stack.get_frame_for_method(method);
+        let frame = stack.get_frame(rc.first_const);
         let data = frame.data();
         data[0].set(receiver);
 
@@ -395,6 +457,27 @@ impl<'gc> Activation<'_, 'gc> {
             let mut activation = Activation::for_regcode(self, method, scope, superclass, frame);
             let mut activation = DropGuard::new(&mut activation, |activation| activation.cleanup());
             activation.run_call(method, rc, data, args)
+        }
+    }
+
+    /// Translates a method again now that the methods it calls were probably
+    /// translated too, and can be inlined.
+    #[cold]
+    #[inline(never)]
+    pub fn optimize(
+        &mut self,
+        method: Method<'gc>,
+        rc: &'gc RegCode<'gc>,
+        scope: ScopeChain<'gc>,
+    ) -> &'gc RegCode<'gc> {
+        // Don't do this again, even when it's recursive.
+        rc.calls_left.set(0);
+        let frame = StackFrame::empty();
+        let mut activation = Activation::for_regcode(self, method, scope, None, frame);
+        let ops = &method.get_verified_info().parsed_code;
+        match compile(&mut activation, method, ops, true) {
+            Some(new) => method.set_regcode(activation.gc(), new),
+            None => rc,
         }
     }
 
@@ -420,9 +503,8 @@ impl<'gc> Activation<'_, 'gc> {
 
         let mc = self.gc();
         self.context.avm2.push_call(mc, method);
-        let ops = &method.get_verified_info().parsed_code;
         let result = match self.timeout_check() {
-            Ok(()) => self.run_regcode(method, ops, rc, frame),
+            Ok(()) => self.run_regcode(method, rc, frame),
             Err(e) => Err(e),
         };
         self.context.avm2.pop_call(mc);
@@ -431,9 +513,21 @@ impl<'gc> Activation<'_, 'gc> {
 
     #[cold]
     #[inline(never)]
-    fn slot_on_null(&mut self, value: Value<'gc>) -> Error<'gc> {
+    fn slot_on_null(&mut self, rc: &RegCode<'gc>, pc: usize, value: Value<'gc>) -> Error<'gc> {
         if matches!(value, Value::Null | Value::Undefined) {
-            make_null_or_undefined_error(self, value, None)
+            // Make the inlined methods show up in the error's stack trace.
+            let mc = self.gc();
+            let at = pc as u32 - 1;
+            let calls = rc.calls.iter();
+            let inlined = calls.filter(|c| (c.code_start..c.code_end).contains(&at));
+            for call in inlined.clone() {
+                self.context.avm2.push_call(mc, call.method);
+            }
+            let error = make_null_or_undefined_error(self, value, None);
+            for _ in inlined {
+                self.context.avm2.pop_call(mc);
+            }
+            error
         } else {
             unreachable!("Cannot access a slot on a primitive")
         }

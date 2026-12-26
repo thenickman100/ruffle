@@ -643,10 +643,11 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         self.timeout_check()?;
 
-        if let Some(regcode) = &verified_info.regcode
+        if let Some(regcode) = method.regcode()
+            && regcode.fits(self.stack.data())
             && regcode.accepts_scope(self, self.outer)
         {
-            return self.run_regcode(method, opcodes, regcode, self.stack.data());
+            return self.run_regcode(method, regcode, self.stack.data());
         }
 
         let mut ip = 0;

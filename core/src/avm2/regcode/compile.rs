@@ -1,17 +1,20 @@
 //! The translation of verified ops into register code.
 
+use super::inline::{self, Body, Call, Candidate, Step};
 use super::{Ins, Kind, Reg, RegCode, SwitchTable};
 use crate::avm2::activation::Activation;
 use crate::avm2::class::Class;
 use crate::avm2::error::Error;
 use crate::avm2::method::{Method, NativeMethodImpl};
 use crate::avm2::multiname::Multiname;
+use crate::avm2::object::{Object, TObject};
 use crate::avm2::op::Op;
 use crate::avm2::script::Script;
 use crate::avm2::value::Value;
 use crate::ecma_conversions::f64_to_wrapping_i32;
 use crate::string::AvmString;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::num::TryFromIntError;
 
@@ -22,6 +25,7 @@ struct Ty<'gc> {
     /// of it, or null.
     class: Option<Class<'gc>>,
     is_null: bool,
+    non_null: bool,
 }
 
 impl<'gc> Ty<'gc> {
@@ -30,6 +34,7 @@ impl<'gc> Ty<'gc> {
             kind,
             class: None,
             is_null: false,
+            non_null: false,
         }
     }
 
@@ -67,12 +72,16 @@ impl<'gc> Ty<'gc> {
         } else if self.is_numeric() && other.is_numeric() {
             Self::new(Kind::N)
         } else if self.kind == Kind::V && other.kind == Kind::V {
-            if self.is_null {
+            let ty = if self.is_null {
                 other
             } else if other.is_null || self.class == other.class {
                 self
             } else {
                 Self::ANY
+            };
+            Self {
+                non_null: self.non_null && other.non_null,
+                ..ty
             }
         } else {
             Self::ANY
@@ -131,7 +140,13 @@ impl From<TryFromIntError> for Unsupported {
 type Res<T> = Result<T, Unsupported>;
 
 struct Compiler<'c, 'gc> {
-    ops: &'c [Op<'gc>],
+    steps: &'c [Step<'gc>],
+    /// The index of the method's own op that each step belongs to.
+    origins: &'c [u32],
+    /// The calls that are inlined.
+    calls: Vec<Call<'gc>>,
+    /// The calls that could be inlined.
+    candidates: Vec<Candidate<'gc>>,
     return_class: Option<Class<'gc>>,
     num_locals: usize,
     first_const: usize,
@@ -142,6 +157,12 @@ struct Compiler<'c, 'gc> {
     code: Vec<Ins>,
     /// Code before this index can't be changed by peephole optimizations.
     barrier: usize,
+    /// The stack position of the current method's first local, if that method
+    /// is inlined.
+    locals_at: Option<usize>,
+    /// Loads before this index can't be combined with other instructions, as
+    /// those belong to another method.
+    load_barrier: usize,
     /// The length of the code that unboxes the parameters.
     prologue: usize,
     num_consts: Vec<u64>,
@@ -149,89 +170,92 @@ struct Compiler<'c, 'gc> {
     classes: Vec<Class<'gc>>,
     scripts: Vec<Script<'gc>>,
     outer_classes: Vec<(usize, Class<'gc>)>,
+    /// Whether the code may rely on the exact scope chain.
+    fixed_outer: bool,
+    /// Whether it does.
+    uses_fixed_outer: bool,
+    /// The ops that use their regular handler.
+    gen_ops: Vec<Op<'gc>>,
     natives: Vec<NativeMethodImpl>,
     switches: Vec<SwitchTable>,
     /// Conversions that are needed on the taken edge of a conditional jump.
     stubs: Vec<Vec<Ins>>,
 }
 
+/// The number of instructions up to which a method is considered small.
+const SMALL: usize = 100;
+
+/// Translates a method. With `inline`, small methods that it calls are included
+/// in its code, if those were already translated themselves.
 pub fn compile<'gc>(
     activation: &mut Activation<'_, 'gc>,
     method: Method<'gc>,
     ops: &[Op<'gc>],
+    inline: bool,
 ) -> Option<RegCode<'gc>> {
     let body = method.body()?;
     let num_locals = body.num_locals as usize;
-    let first_const = num_locals + body.max_stack as usize;
-    if first_const > 200 || ops.is_empty() {
-        return None;
-    }
+    let max_stack = body.max_stack as usize;
 
-    let mut locals = vec![Ty::ANY; num_locals];
-    locals[0] = Ty::boxed(method.bound_class());
-    let params = method.resolved_param_config();
-    for (i, param) in params.iter().enumerate() {
-        locals[i + 1] = Ty::of(param.param_type);
-    }
-
-    let mut c = Compiler {
-        ops,
-        return_class: method.resolved_return_type(),
+    let steps = ops.iter().map(|op| Step::Op(*op)).collect::<Vec<_>>();
+    let origins: Vec<_> = (0..steps.len() as u32).collect();
+    let mut c = Compiler::new(
+        method,
+        &steps,
+        &origins,
+        Vec::new(),
         num_locals,
-        first_const,
-        blocks: Vec::new(),
-        block_at: HashMap::new(),
-        st: State {
-            locals,
-            stack: Vec::new(),
-        },
-        code: Vec::new(),
-        barrier: 0,
-        prologue: 0,
-        num_consts: Vec::new(),
-        val_consts: Vec::new(),
-        classes: Vec::new(),
-        scripts: Vec::new(),
-        outer_classes: Vec::new(),
-        natives: Vec::new(),
-        switches: Vec::new(),
-        stubs: Vec::new(),
-    };
+        max_stack,
+        inline,
+    )?;
     c.run(activation).ok()?;
+    // Larger stack frames would limit how deep a recursive method can go.
+    let is_recursive = c.candidates.iter().any(|c| c.method == method);
+    if inline && !c.candidates.is_empty() && !is_recursive {
+        for callee in &c.candidates {
+            // Methods can only be inlined once this was done for them too.
+            if let Some(rc) = callee.method.regcode()
+                && rc.calls_left.get() != 0
+                && rc.code.len() <= SMALL
+            {
+                activation.optimize(callee.method, rc, rc.outer);
+            }
+        }
+        let e = inline::expand(
+            &steps,
+            activation,
+            method,
+            &c.candidates,
+            num_locals,
+            max_stack,
+        );
+        let mut expanded = Compiler::new(
+            method,
+            &e.steps,
+            &e.origins,
+            e.calls,
+            num_locals,
+            e.max_stack,
+            inline,
+        );
+        if let Some(c) = &mut expanded
+            && c.run(activation).is_ok()
+        {
+            return Some(c.finish(activation, method, inline));
+        }
+    }
+    Some(c.finish(activation, method, inline))
+}
 
-    let param_kinds: Box<[_]> = params.iter().map(|p| Kind::of(p.param_type)).collect();
-    let is_leaf = !method.is_variadic()
-        && c.code[c.prologue..].iter().all(|ins| {
-            !matches!(
-                ins,
-                Ins::Gen { .. }
-                    | Ins::CallMethod { .. }
-                    | Ins::CallNative { .. }
-                    | Ins::Globals { .. }
-                    | Ins::IndexI { .. }
-                    | Ins::IndexN { .. }
-                    | Ins::CoerceV { .. }
-                    | Ins::VToN { .. }
-                    | Ins::VToI { .. }
-                    | Ins::VToU { .. }
-            )
-        });
-
-    Some(RegCode {
-        params: param_kinds,
-        is_leaf,
-        is_variadic: method.is_variadic(),
-        scripts: c.scripts.into(),
-        natives: c.natives.into(),
-        code: c.code.into(),
-        num_consts: c.num_consts.into(),
-        switches: c.switches.into(),
-        val_consts: c.val_consts.into(),
-        classes: c.classes.into(),
-        first_const,
-        outer: activation.outer(),
-        outer_classes: c.outer_classes.into(),
-    })
+/// What a method with this return type returns without a value.
+fn void_result(class: Option<Class<'_>>) -> Value<'_> {
+    match class {
+        Some(c) if c.is_builtin_void() => Value::Undefined,
+        Some(c) if c.is_builtin_numeric() => 0.into(),
+        Some(c) if c.is_builtin_boolean() => false.into(),
+        Some(_) => Value::Null,
+        None => Value::Undefined,
+    }
 }
 
 /// The number of values an op with this multiname pops for its lazy parts.
@@ -239,7 +263,137 @@ fn lazy(multiname: &Multiname<'_>) -> usize {
     multiname.has_lazy_name() as usize + multiname.has_lazy_ns() as usize
 }
 
-impl<'gc> Compiler<'_, 'gc> {
+impl<'c, 'gc> Compiler<'c, 'gc> {
+    fn new(
+        method: Method<'gc>,
+        steps: &'c [Step<'gc>],
+        origins: &'c [u32],
+        calls: Vec<Call<'gc>>,
+        num_locals: usize,
+        max_stack: usize,
+        inline: bool,
+    ) -> Option<Self> {
+        let first_const = num_locals + max_stack;
+        if first_const > 200 || steps.is_empty() {
+            return None;
+        }
+
+        let mut locals = vec![Ty::ANY; num_locals];
+        locals[0] = Ty {
+            non_null: method.bound_class().is_some(),
+            ..Ty::boxed(method.bound_class())
+        };
+        for (i, param) in method.resolved_param_config().iter().enumerate() {
+            locals[i + 1] = Ty::of(param.param_type);
+        }
+
+        Some(Compiler {
+            steps,
+            origins,
+            calls,
+            candidates: Vec::new(),
+            return_class: method.resolved_return_type(),
+            num_locals,
+            first_const,
+            blocks: Vec::new(),
+            block_at: HashMap::new(),
+            st: State {
+                locals,
+                stack: Vec::new(),
+            },
+            code: Vec::new(),
+            barrier: 0,
+            locals_at: None,
+            load_barrier: 0,
+            prologue: 0,
+            num_consts: Vec::new(),
+            val_consts: Vec::new(),
+            classes: Vec::new(),
+            scripts: Vec::new(),
+            outer_classes: Vec::new(),
+            // Function closures have a new scope chain every time.
+            fixed_outer: inline && method.bound_class().is_some(),
+            uses_fixed_outer: false,
+            gen_ops: Vec::new(),
+            natives: Vec::new(),
+            switches: Vec::new(),
+            stubs: Vec::new(),
+        })
+    }
+
+    fn finish(
+        &mut self,
+        activation: &mut Activation<'_, 'gc>,
+        method: Method<'gc>,
+        inline: bool,
+    ) -> RegCode<'gc> {
+        let params = method.resolved_param_config();
+        let is_leaf = !method.is_variadic()
+            && self.code[self.prologue..].iter().all(|ins| {
+                !matches!(
+                    ins,
+                    Ins::Gen { .. }
+                        | Ins::Alloc { .. }
+                        | Ins::PushCall { .. }
+                        | Ins::PopCall
+                        | Ins::CallMethod { .. }
+                        | Ins::CallNative { .. }
+                        | Ins::Globals { .. }
+                        | Ins::IndexI { .. }
+                        | Ins::IndexN { .. }
+                        | Ins::CoerceV { .. }
+                        | Ins::VToN { .. }
+                        | Ins::VToI { .. }
+                        | Ins::VToU { .. }
+                )
+            });
+        // `Step::Object` can only stand in for a fixed scope.
+        let can_inline = self.fixed_outer
+            && !method.is_variadic()
+            && !method.sets_dxns()
+            && self.outer_classes.is_empty()
+            && !self.blocks[0].live_in[params.len() + 1..].contains(&true)
+            && self.gen_ops.iter().all(inline::can_move)
+            && inline::can_inline(self.steps);
+        let needs_outer = self.uses_fixed_outer || !is_leaf;
+        let body = can_inline.then(|| {
+            Box::new(Body {
+                steps: inline::body_steps(activation, self.steps),
+                calls: self.calls.clone(),
+                outer: needs_outer.then(|| activation.outer()),
+                is_leaf,
+                num_locals: self.num_locals,
+                max_stack: self.first_const - self.num_locals,
+            })
+        });
+
+        RegCode {
+            params: params.iter().map(|p| Kind::of(p.param_type)).collect(),
+            is_leaf,
+            is_variadic: method.is_variadic(),
+            scripts: std::mem::take(&mut self.scripts).into(),
+            natives: std::mem::take(&mut self.natives).into(),
+            num_consts: std::mem::take(&mut self.num_consts).into(),
+            switches: std::mem::take(&mut self.switches).into(),
+            val_consts: std::mem::take(&mut self.val_consts).into(),
+            classes: std::mem::take(&mut self.classes).into(),
+            first_const: self.first_const,
+            outer: activation.outer(),
+            uses_fixed_outer: self.uses_fixed_outer,
+            outer_classes: std::mem::take(&mut self.outer_classes).into(),
+            calls_left: Cell::new(match self.code.len() {
+                _ if inline => 0,
+                ..=SMALL => 25,
+                _ => 50,
+            }),
+            code: std::mem::take(&mut self.code).into(),
+            pushes_calls: self.calls.iter().any(|c| !c.is_leaf),
+            calls: std::mem::take(&mut self.calls).into(),
+            ops: std::mem::take(&mut self.gen_ops).into(),
+            body,
+        }
+    }
+
     fn run(&mut self, activation: &mut Activation<'_, 'gc>) -> Res<()> {
         self.find_blocks();
         self.find_live_locals();
@@ -258,29 +412,18 @@ impl<'gc> Compiler<'_, 'gc> {
         while let Some(b) = worklist.pop() {
             self.st = entries[b].clone().unwrap();
             self.barrier = self.code.len();
+            self.load_barrier = self.code.len();
             let succs = self.block_body(activation, b)?;
             for s in succs {
-                let mut new = self.st.clone();
-                for (_, place) in &mut new.stack {
-                    *place = Place::Own;
-                }
-                self.kill_dead(s, &mut new);
-                if let Some(old) = &entries[s] {
-                    for (n, o) in new.locals.iter_mut().zip(&old.locals) {
-                        *n = o.join(*n);
-                    }
-                    if new.stack.len() != old.stack.len() {
-                        return Err(Unsupported);
-                    }
-                    for (n, o) in new.stack.iter_mut().zip(&old.stack) {
-                        n.0 = o.0.join(n.0);
-                    }
-                    if new == *old {
-                        continue;
-                    }
-                }
-                entries[s] = Some(new);
-                worklist.push(s);
+                let st = self.st.clone();
+                self.merge_entry(&mut entries, &mut worklist, s, st)?;
+            }
+            if let Step::Guard { call } = self.steps[self.blocks[b].end - 1] {
+                // The regular call.
+                self.after_call(activation, call)?;
+                let end = self.block_at[&self.calls[call as usize].end];
+                let st = self.st.clone();
+                self.merge_entry(&mut entries, &mut worklist, end, st)?;
             }
             self.reset_output();
         }
@@ -303,9 +446,10 @@ impl<'gc> Compiler<'_, 'gc> {
             };
             offsets[b] = self.code.len() as u32;
             self.barrier = self.code.len();
+            self.load_barrier = self.code.len();
             self.st = entry;
             let succs = self.block_body(activation, b)?;
-            self.finish_block(b, &succs, &entries)?;
+            self.finish_block(activation, b, &succs, &entries)?;
         }
         for stub in std::mem::take(&mut self.stubs) {
             offsets.push(self.code.len() as u32);
@@ -326,7 +470,40 @@ impl<'gc> Compiler<'_, 'gc> {
         Ok(())
     }
 
+    /// Adds a state in which a block can be entered.
+    fn merge_entry(
+        &self,
+        entries: &mut [Option<State<'gc>>],
+        worklist: &mut Vec<usize>,
+        block: usize,
+        mut new: State<'gc>,
+    ) -> Res<()> {
+        for (_, place) in &mut new.stack {
+            *place = Place::Own;
+        }
+        self.kill_dead(block, &mut new);
+        if let Some(old) = &entries[block] {
+            for (n, o) in new.locals.iter_mut().zip(&old.locals) {
+                *n = o.join(*n);
+            }
+            if new.stack.len() != old.stack.len() {
+                return Err(Unsupported);
+            }
+            for (n, o) in new.stack.iter_mut().zip(&old.stack) {
+                n.0 = o.0.join(n.0);
+            }
+            if new == *old {
+                return Ok(());
+            }
+        }
+        entries[block] = Some(new);
+        worklist.push(block);
+        Ok(())
+    }
+
     fn reset_output(&mut self) {
+        self.candidates.clear();
+        self.gen_ops.clear();
         self.code.clear();
         self.num_consts.clear();
         self.val_consts.clear();
@@ -339,10 +516,10 @@ impl<'gc> Compiler<'_, 'gc> {
     }
 
     fn find_blocks(&mut self) {
-        let mut leader = vec![false; self.ops.len() + 1];
+        let mut leader = vec![false; self.steps.len() + 1];
         leader[0] = true;
-        for (i, op) in self.ops.iter().enumerate() {
-            let (targets, ends) = jumps(op);
+        for i in 0..self.steps.len() {
+            let (targets, ends) = self.jumps(i);
             for t in targets {
                 leader[t] = true;
             }
@@ -350,9 +527,9 @@ impl<'gc> Compiler<'_, 'gc> {
                 leader[i + 1] = true;
             }
         }
-        let starts: Vec<_> = (0..self.ops.len()).filter(|i| leader[*i]).collect();
+        let starts: Vec<_> = (0..self.steps.len()).filter(|i| leader[*i]).collect();
         for (n, &start) in starts.iter().enumerate() {
-            let end = starts.get(n + 1).copied().unwrap_or(self.ops.len());
+            let end = starts.get(n + 1).copied().unwrap_or(self.steps.len());
             self.block_at.insert(start, n);
             self.blocks.push(Block {
                 start,
@@ -364,18 +541,30 @@ impl<'gc> Compiler<'_, 'gc> {
 
     /// The blocks that can run after a block. A fallthrough comes last.
     fn successors(&self, b: usize) -> Vec<usize> {
-        let last = &self.ops[self.blocks[b].end - 1];
-        let (targets, _) = jumps(last);
+        let last = self.blocks[b].end - 1;
+        let (targets, _) = self.jumps(last);
         let mut succs: Vec<_> = targets.iter().map(|t| self.block_at[t]).collect();
-        let falls_through = !matches!(
-            last,
-            Op::Jump { .. }
-                | Op::PopJump { .. }
-                | Op::LookupSwitch(_)
-                | Op::ReturnValue { .. }
-                | Op::ReturnVoid { .. }
-                | Op::Throw
-        );
+        if let Step::Guard { .. } = self.steps[last] {
+            // The regular call is handled separately, as it changes the stack.
+            succs.clear();
+        }
+        let falls_through = match self.steps[last] {
+            Step::Op(op) => !matches!(
+                op,
+                Op::Jump { .. }
+                    | Op::PopJump { .. }
+                    | Op::LookupSwitch(_)
+                    | Op::ReturnValue { .. }
+                    | Op::ReturnVoid { .. }
+                    | Op::Throw
+            ),
+            Step::Return { .. } => targets.is_empty(),
+            Step::LocalOp { .. }
+            | Step::Object(_)
+            | Step::Alloc { .. }
+            | Step::Guard { .. }
+            | Step::Enter { .. } => true,
+        };
         if falls_through && b + 1 < self.blocks.len() {
             succs.push(b + 1);
         }
@@ -393,11 +582,14 @@ impl<'gc> Compiler<'_, 'gc> {
                         *l |= s;
                     }
                 }
-                for op in self.ops[self.blocks[b].start..self.blocks[b].end]
+                for step in self.steps[self.blocks[b].start..self.blocks[b].end]
                     .iter()
                     .rev()
                 {
-                    match *op {
+                    let Step::Op(op) = *step else {
+                        continue;
+                    };
+                    match op {
                         Op::SetLocal { index } | Op::StoreLocal { index } | Op::Kill { index } => {
                             live[index as usize] = false
                         }
@@ -451,6 +643,15 @@ impl<'gc> Compiler<'_, 'gc> {
         }
     }
 
+    /// Like `last`, for combining it with another instruction.
+    fn last_load(&mut self) -> Option<Ins> {
+        if self.code.len() > self.load_barrier {
+            self.last().copied()
+        } else {
+            None
+        }
+    }
+
     fn const_num(&mut self, bits: u64) -> Res<Reg> {
         let i = match self.num_consts.iter().position(|c| *c == bits) {
             Some(i) => i,
@@ -460,6 +661,36 @@ impl<'gc> Compiler<'_, 'gc> {
             }
         };
         Ok(Reg::try_from(self.first_const + i)?)
+    }
+
+    /// The object at a stack position, if it's always the same.
+    fn const_object(&self, pos: usize) -> Option<Object<'gc>> {
+        match self.st.stack[pos].1 {
+            Place::Const(Const::Val(k)) => self.val_consts[k as usize].as_object(),
+            _ => None,
+        }
+    }
+
+    /// The class in a slot of an object that's always the same. Class
+    /// definitions don't change after they're created.
+    fn const_slot(&self, pos: usize, slot: usize) -> Option<Object<'gc>> {
+        let object = self.const_object(pos)?;
+        let value = object
+            .vtable()
+            .is_const_slot(slot)
+            .then(|| object.get_slot(slot));
+        value?.as_object().filter(|o| o.as_class_object().is_some())
+    }
+
+    /// Pushes an object that's always the same.
+    fn push_object(&mut self, object: Value<'gc>, class: Option<Class<'gc>>) -> Res<()> {
+        let k = self.const_val(object)?;
+        let ty = Ty {
+            non_null: true,
+            ..Ty::boxed(class)
+        };
+        self.push(ty, Place::Const(Const::Val(k)));
+        Ok(())
     }
 
     /// Returns the index of a `Value` constant.
@@ -607,6 +838,9 @@ impl<'gc> Compiler<'_, 'gc> {
     /// Moves an entry to its own register, keeping its kind.
     fn settle(&mut self, pos: usize) -> Res<()> {
         let (ty, place) = self.st.stack[pos];
+        if ty.kind == Kind::Dead {
+            return Ok(());
+        }
         if place != Place::Own {
             if ty.kind == Kind::V {
                 self.val_own(pos)?;
@@ -629,10 +863,32 @@ impl<'gc> Compiler<'_, 'gc> {
         Ok(())
     }
 
+    fn local_reg(&self, index: u32) -> Reg {
+        match self.locals_at {
+            Some(base) => self.own(base + index as usize),
+            None => index as Reg,
+        }
+    }
+
+    fn local(&self, index: u32) -> Res<(Ty<'gc>, Place)> {
+        let (ty, place) = match self.locals_at {
+            Some(base) => self.st.stack[base + index as usize],
+            None => (self.st.locals[index as usize], Place::Own),
+        };
+        if ty.kind == Kind::Dead {
+            return Err(Unsupported);
+        }
+        let place = match place {
+            Place::Own => Place::Reg(self.local_reg(index)),
+            place => place,
+        };
+        Ok((ty, place))
+    }
+
     fn set_local(&mut self, index: u32, keep: bool) -> Res<()> {
         let pos = self.top(0);
         let (ty, place) = self.st.stack[pos];
-        let d = index as Reg;
+        let d = self.local_reg(index);
         if place != Place::Reg(d) {
             let mut aliased = false;
             for p in 0..pos {
@@ -662,7 +918,11 @@ impl<'gc> Compiler<'_, 'gc> {
                 self.emit(Ins::MovN { d, a });
             }
         }
-        self.st.locals[index as usize] = ty;
+        if let Some(base) = self.locals_at {
+            self.st.stack[base + index as usize] = (ty, Place::Own);
+        } else {
+            self.st.locals[index as usize] = ty;
+        }
         if !keep {
             self.drop_top(1);
         } else if !matches!(place, Place::Const(_)) {
@@ -692,11 +952,7 @@ impl<'gc> Compiler<'_, 'gc> {
         self.drop_top(2);
         let d = self.push_own(Ty::new(result));
         let ins = ins(d, a, b);
-        let ins = match self
-            .last()
-            .copied()
-            .and_then(|last| ins.with_load(last, owns))
-        {
+        let ins = match self.last_load().and_then(|last| ins.with_load(last, owns)) {
             Some(fused) => {
                 self.code.pop();
                 fused
@@ -717,7 +973,10 @@ impl<'gc> Compiler<'_, 'gc> {
 
     /// Converts the top entry to an unboxed kind.
     fn coerce(&mut self, to: Kind) -> Res<()> {
-        let pos = self.top(0);
+        self.coerce_at(self.top(0), to)
+    }
+
+    fn coerce_at(&mut self, pos: usize, to: Kind) -> Res<()> {
         let (ty, place) = self.st.stack[pos];
         if ty.kind == to {
             return Ok(());
@@ -765,13 +1024,23 @@ impl<'gc> Compiler<'_, 'gc> {
         Ok(())
     }
 
+    /// Adds a step's op to the ones that use their regular handler.
+    fn gen_op(&mut self, i: usize) -> Res<u32> {
+        let Step::Op(op) = self.steps[i] else {
+            return Err(Unsupported);
+        };
+        self.gen_ops.push(op);
+        Ok(u32::try_from(self.gen_ops.len() - 1)?)
+    }
+
     /// Runs an op using its regular handler.
     fn generic(&mut self, i: usize, pops: usize, result: Option<Ty<'gc>>) -> Res<()> {
         for n in (0..pops).rev() {
             self.val_own(self.top(n))?;
         }
         let sp = self.own(self.st.stack.len());
-        self.emit(Ins::Gen { sp, op: i as u32 });
+        let op = self.gen_op(i)?;
+        self.emit(Ins::Gen { sp, op });
         self.drop_top(pops);
         if let Some(ty) = result {
             let d = self.push_own(ty);
@@ -810,13 +1079,19 @@ impl<'gc> Compiler<'_, 'gc> {
         let pos = self.top(0);
         let (object, place) = self.st.stack[pos];
         let ty = Ty::of(self.slot_ty(activation, object, slot)?.flatten());
+
+        if let Some(value) = self.const_slot(pos, slot) {
+            self.drop_top(1);
+            return self.push_object(value.into(), ty.class);
+        }
+
         let s = u16::try_from(slot)?;
         let a = self.val(pos)?;
         let own = self.own(pos);
 
         // Load through a pointer that was just loaded from another object.
         if place == Place::Own
-            && let Some(&mut Ins::LdV { d, a, s: s1 }) = self.last()
+            && let Some(Ins::LdV { d, a, s: s1 }) = self.last_load()
             && d == own
             && matches!(ty.kind, Kind::N | Kind::V)
         {
@@ -940,8 +1215,10 @@ impl<'gc> Compiler<'_, 'gc> {
     fn next_is_int_coercion(&self, i: usize) -> bool {
         !self.block_at.contains_key(&(i + 1))
             && matches!(
-                self.ops.get(i + 1),
-                Some(Op::CoerceI | Op::CoerceU | Op::SetSlotCoerceI { .. })
+                self.steps.get(i + 1),
+                Some(Step::Op(
+                    Op::CoerceI | Op::CoerceU | Op::SetSlotCoerceI { .. }
+                ))
             )
     }
 
@@ -977,11 +1254,14 @@ impl<'gc> Compiler<'_, 'gc> {
     }
 
     fn coerce_class(&mut self, class: Class<'gc>) -> Res<()> {
+        self.coerce_class_at(self.top(0), class)
+    }
+
+    fn coerce_class_at(&mut self, pos: usize, class: Class<'gc>) -> Res<()> {
         let ty = Ty::of(Some(class));
         if ty.kind != Kind::V {
-            return self.coerce(ty.kind);
+            return self.coerce_at(pos, ty.kind);
         }
-        let pos = self.top(0);
         let a = self.val(pos)?;
         let i = match self.classes.iter().position(|c| *c == class) {
             Some(i) => i,
@@ -1011,7 +1291,36 @@ impl<'gc> Compiler<'_, 'gc> {
         let any = Some(Ty::ANY);
         let boolean = Some(Ty::new(Kind::B));
         let int = Some(Ty::new(Kind::I));
-        match self.ops[i] {
+        let op = match self.steps[i] {
+            Step::Op(op) => {
+                self.locals_at = None;
+                op
+            }
+            Step::LocalOp { op, base } => {
+                self.locals_at = Some(base as usize);
+                op
+            }
+            Step::Object(object) => {
+                let class = object.instance_class(activation);
+                return self.push_object(object, Some(class));
+            }
+            Step::Alloc { call } => return self.alloc(call),
+            Step::Guard { call } => return self.guard(call),
+            Step::Enter { call } => return self.enter_call(call),
+            Step::Return {
+                call,
+                class,
+                is_void,
+            } => {
+                if is_void {
+                    let k = self.const_val(void_result(class))?;
+                    self.push(Ty::ANY, Place::Const(Const::Val(k)));
+                    return self.leave_call(call, None);
+                }
+                return self.leave_call(call, class);
+            }
+        };
+        match op {
             Op::Nop
             | Op::CoerceA
             | Op::Debug { .. }
@@ -1075,11 +1384,8 @@ impl<'gc> Compiler<'_, 'gc> {
             }
 
             Op::GetLocal { index } => {
-                let ty = self.st.locals[index as usize];
-                if ty.kind == Kind::Dead {
-                    return Err(Unsupported);
-                }
-                self.push(ty, Place::Reg(index as Reg));
+                let (ty, place) = self.local(index)?;
+                self.push(ty, place);
             }
             Op::SetLocal { index } => self.set_local(index, false)?,
             Op::StoreLocal { index } => self.set_local(index, true)?,
@@ -1089,23 +1395,25 @@ impl<'gc> Compiler<'_, 'gc> {
                 self.set_local(index, false)?;
             }
             Op::IncLocal { index } | Op::DecLocal { index } => {
-                let by = if matches!(self.ops[i], Op::IncLocal { .. }) {
+                let by = if matches!(op, Op::IncLocal { .. }) {
                     1.0
                 } else {
                     -1.0
                 };
-                self.push(self.st.locals[index as usize], Place::Reg(index as Reg));
+                let (ty, place) = self.local(index)?;
+                self.push(ty, place);
                 self.push(Ty::new(Kind::N), Place::Const(Const::Num(by)));
                 self.binary(Kind::N, Kind::N, |d, a, b| Ins::AddN { d, a, b })?;
                 self.set_local(index, false)?;
             }
             Op::IncLocalI { index } | Op::DecLocalI { index } => {
-                let k = if matches!(self.ops[i], Op::IncLocalI { .. }) {
+                let k = if matches!(op, Op::IncLocalI { .. }) {
                     1
                 } else {
                     -1
                 };
-                self.push(self.st.locals[index as usize], Place::Reg(index as Reg));
+                let (ty, place) = self.local(index)?;
+                self.push(ty, place);
                 self.add_int(k)?;
                 self.set_local(index, false)?;
             }
@@ -1133,11 +1441,7 @@ impl<'gc> Compiler<'_, 'gc> {
             Op::Modulo => self.binary(Kind::N, Kind::N, |d, a, b| Ins::RemN { d, a, b })?,
             Op::Negate => self.unary(Kind::N, Kind::N, |d, a| Ins::NegN { d, a })?,
             Op::Increment | Op::Decrement => {
-                let by = if matches!(self.ops[i], Op::Increment) {
-                    1
-                } else {
-                    -1
-                };
+                let by = if matches!(op, Op::Increment) { 1 } else { -1 };
                 if self.ty(self.top(0)).is_int() && self.next_is_int_coercion(i) {
                     self.add_int(by)?;
                 } else {
@@ -1263,6 +1567,16 @@ impl<'gc> Compiler<'_, 'gc> {
                 push_return_value,
             } => {
                 let receiver = self.ty(self.top(num_args as usize));
+                let base = self.top(num_args as usize);
+                self.candidates.extend(Candidate::call(
+                    i,
+                    receiver.class,
+                    self.const_object(base),
+                    index,
+                    num_args,
+                    base,
+                    push_return_value,
+                ));
                 let ty = self.method_return(activation, receiver, index)?;
                 let a = self.call_operands(num_args)?;
                 self.emit(Ins::CallMethod {
@@ -1318,6 +1632,14 @@ impl<'gc> Compiler<'_, 'gc> {
             Op::Construct { num_args } => self.generic(i, num_args as usize + 1, any)?,
             Op::ConstructSlot { index, num_args } => {
                 let object = self.ty(self.top(num_args as usize));
+                let base = self.top(num_args as usize);
+                if let Some(class) = self
+                    .const_slot(base, index)
+                    .and_then(|o| o.as_class_object())
+                {
+                    self.candidates
+                        .extend(Candidate::construct(i, class, num_args, base));
+                }
                 let class = self.slot_ty(activation, object, index)?.flatten();
                 let ty = Ty::boxed(class.and_then(|c| c.i_class()));
                 self.generic(i, num_args as usize + 1, Some(ty))?;
@@ -1333,7 +1655,7 @@ impl<'gc> Compiler<'_, 'gc> {
                 let a = self.val(self.top(1))?;
                 self.drop_top(2);
                 let d = self.push_own(Ty::ANY);
-                let op = i as u32;
+                let op = self.gen_op(i)?;
                 self.emit(if kind == Kind::I {
                     Ins::IndexI { d, a, b, op }
                 } else {
@@ -1361,12 +1683,24 @@ impl<'gc> Compiler<'_, 'gc> {
             Op::GetOuterScope { index } => {
                 let scope = activation.outer().get_unchecked(index).values();
                 let class = scope.instance_class(activation);
+                if self.fixed_outer && matches!(scope, Value::Object(_)) {
+                    self.uses_fixed_outer = true;
+                    self.push_object(scope, Some(class))?;
+                    return Ok(());
+                }
                 if !self.outer_classes.contains(&(index, class)) {
                     self.outer_classes.push((index, class));
                 }
-                self.generic(i, 0, Some(Ty::boxed(Some(class))))?;
+                let ty = Ty {
+                    non_null: true,
+                    ..Ty::boxed(Some(class))
+                };
+                self.generic(i, 0, Some(ty))?;
             }
             Op::GetScopeObject { .. } => self.generic(i, 0, any)?,
+            Op::GetScriptGlobals { script } if let Some(globals) = script.initialized_globals() => {
+                self.push_object(globals.into(), Some(script.global_class()))?
+            }
             Op::GetScriptGlobals { script } => {
                 self.scripts.push(script);
                 let script_index = u16::try_from(self.scripts.len() - 1)?;
@@ -1412,15 +1746,8 @@ impl<'gc> Compiler<'_, 'gc> {
             Op::Throw => self.generic(i, 1, None)?,
             Op::ReturnValue { return_type } => self.return_value(return_type)?,
             Op::ReturnVoid { return_type } => {
-                let value = match return_type {
-                    Some(c) if c.is_builtin_void() => Value::Undefined,
-                    Some(c) if c.is_builtin_numeric() => 0.into(),
-                    Some(c) if c.is_builtin_boolean() => false.into(),
-                    Some(_) => Value::Null,
-                    None => Value::Undefined,
-                };
                 // There may be no stack, but there's always local 0.
-                let k = self.const_val(value)?;
+                let k = self.const_val(void_result(return_type))?;
                 self.emit(Ins::ConstV { d: 0, k });
                 self.emit(Ins::Ret { a: 0 });
             }
@@ -1435,11 +1762,11 @@ impl<'gc> Compiler<'_, 'gc> {
                 self.settle_all()?;
                 let table = self.switches.len() as u32;
                 self.switches.push(SwitchTable {
-                    default: self.block_at[&switch.default_offset.get()] as u32,
+                    default: self.block_at[&self.step_of(switch.default_offset.get())] as u32,
                     cases: switch
                         .case_offsets
                         .iter()
-                        .map(|t| self.block_at[&t.get()] as u32)
+                        .map(|t| self.block_at[&self.step_of(t.get())] as u32)
                         .collect(),
                 });
                 self.emit(Ins::Switch { a, table });
@@ -1524,34 +1851,222 @@ impl<'gc> Compiler<'_, 'gc> {
         }
         for (pos, (ty, _)) in entry.stack.iter().enumerate() {
             let from = self.st.stack[pos].0.kind;
-            if ty.kind != from {
+            if ty.kind != Kind::Dead && ty.kind != from {
                 let r = self.own(pos);
                 self.convert(r, r, from, ty.kind);
             }
         }
     }
 
+    /// Jumps to the end of a block's code to another block.
+    fn jump_to(&mut self, from: usize, to: usize) {
+        if to != from + 1 {
+            self.emit(Ins::Jmp { t: to as u32 });
+        }
+    }
+
+    /// Sets the target of a conditional jump to a block, by way of the code
+    /// that was emitted after the jump, if any.
+    fn finish_stub(&mut self, jump: usize, block: usize) {
+        let mut stub = self.code.split_off(jump + 1);
+        let target = if stub.is_empty() {
+            block
+        } else {
+            stub.push(Ins::Jmp { t: block as u32 });
+            self.stubs.push(stub);
+            self.blocks.len() + self.stubs.len() - 1
+        };
+        *self.code[jump].target().unwrap() = target as u32;
+    }
+
+    // Inlined calls
+
+    /// Checks that a call would run the method that's inlined.
+    fn guard(&mut self, call: u16) -> Res<()> {
+        let base = self.calls[call as usize].base;
+        self.val_own(base)?;
+        self.st.stack[base].1 = Place::Own;
+        self.settle_all()?;
+        self.emit(Ins::Guard {
+            a: self.own(base),
+            call,
+            t: 0,
+        });
+        self.st.stack[base].0.non_null = true;
+        Ok(())
+    }
+
+    /// Changes the stack like a call does. Returns the kind of the result.
+    fn after_call(&mut self, activation: &mut Activation<'_, 'gc>, call: u16) -> Res<Kind> {
+        let Call { base, index, .. } = self.calls[call as usize];
+        let push_result = self.calls[call as usize].push_result;
+        let ty = self.method_return(activation, self.ty(base), index as usize)?;
+        self.st.stack.truncate(base);
+        if push_result {
+            self.push_own(ty);
+        }
+        Ok(ty.kind)
+    }
+
+    /// Calls a method that isn't the one that's inlined.
+    fn regular_call(&mut self, activation: &mut Activation<'_, 'gc>, call: u16) -> Res<()> {
+        let Call { base, index, .. } = self.calls[call as usize];
+        let push_result = self.calls[call as usize].push_result;
+        let args = self.st.stack.len() - 1 - base;
+        for pos in base..=base + args {
+            self.val_own(pos)?;
+        }
+        let a = self.own(base);
+        let args = args as u8;
+        self.emit(Ins::CallMethod { a, args, index });
+        let kind = self.after_call(activation, call)?;
+        if push_result {
+            self.unbox(a, a, kind);
+        }
+        Ok(())
+    }
+
+    /// Replaces the first operand of a constructor call with a new object.
+    fn alloc(&mut self, call: u16) -> Res<()> {
+        let base = self.calls[call as usize].base;
+        let class = self.calls[call as usize].constructs.ok_or(Unsupported)?;
+        let k = self.const_val(class.into())?;
+        self.emit(Ins::Alloc {
+            d: self.own(base),
+            k,
+        });
+        let ty = Ty {
+            non_null: true,
+            ..Ty::boxed(Some(class.inner_class_definition()))
+        };
+        self.st.stack[base] = (ty, Place::Own);
+        Ok(())
+    }
+
+    /// Turns the operands of a call into the locals of the inlined method.
+    fn enter_call(&mut self, call: u16) -> Res<()> {
+        let Call { method, base, .. } = self.calls[call as usize];
+        if !self.ty(base).non_null {
+            let a = self.val(base)?;
+            self.emit(Ins::NullCheck { a });
+            self.st.stack[base].0.non_null = true;
+        }
+        if !self.calls[call as usize].uses_receiver {
+            self.st.stack[base] = (Ty::new(Kind::Dead), Place::Own);
+        }
+        for (i, param) in method.resolved_param_config().iter().enumerate() {
+            let pos = base + 1 + i;
+            if pos == self.st.stack.len() {
+                let k = self.const_val(param.default_value.ok_or(Unsupported)?)?;
+                self.push(Ty::ANY, Place::Const(Const::Val(k)));
+            }
+            let Some(class) = param.param_type else {
+                continue;
+            };
+            let ty = self.ty(pos);
+            let is_null = ty.is_null && Kind::of(Some(class)) == Kind::V;
+            if !is_null && !ty.class.is_some_and(|c| c.has_class_in_chain(class)) {
+                self.coerce_class_at(pos, class)?;
+            }
+        }
+        while self.st.stack.len() < base + self.calls[call as usize].num_locals {
+            self.push(Ty::new(Kind::Dead), Place::Own);
+        }
+        self.load_barrier = self.code.len();
+        if self.calls[call as usize].is_leaf {
+            self.calls[call as usize].code_start = self.code.len() as u32;
+        } else {
+            self.emit(Ins::PushCall { call });
+        }
+        Ok(())
+    }
+
+    /// Replaces the locals of an inlined method with its result.
+    fn leave_call(&mut self, call: u16, class: Option<Class<'gc>>) -> Res<()> {
+        let base = self.calls[call as usize].base;
+        let return_class = self.calls[call as usize].method.resolved_return_type();
+        let pos = self.top(0);
+        let want = Kind::of(class.or(return_class));
+        if want != Kind::V && self.calls[call as usize].push_result {
+            self.coerce(want)?;
+        } else if let Some(class) = class {
+            self.coerce_class(class)?;
+        }
+
+        let is_leaf = self.calls[call as usize].is_leaf;
+        if is_leaf {
+            self.calls[call as usize].code_end = self.code.len() as u32;
+        }
+        if self.calls[call as usize].constructs.is_some() {
+            self.st.stack.truncate(base + 1);
+            if !is_leaf {
+                self.emit(Ins::PopCall);
+            }
+            self.load_barrier = self.code.len();
+            return Ok(());
+        }
+
+        let (ty, place) = self.st.stack[pos];
+        self.st.stack.truncate(base);
+        if self.calls[call as usize].push_result {
+            let (from, to) = (self.own(pos), self.own(base));
+            let place = match place {
+                Place::Own => {
+                    let is_val = ty.kind == Kind::V;
+                    match self.last().and_then(|i| i.dest()) {
+                        Some((d, val)) if *d == from && val == is_val => *d = to,
+                        _ => self.copy(to, from, ty.kind),
+                    }
+                    Place::Own
+                }
+                // The other locals are gone after this.
+                Place::Reg(r) if r >= to => {
+                    if r != to {
+                        self.copy(to, r, ty.kind);
+                    }
+                    Place::Own
+                }
+                place => place,
+            };
+            self.push(ty, place);
+        }
+        if !is_leaf {
+            self.emit(Ins::PopCall);
+        }
+        self.load_barrier = self.code.len();
+        Ok(())
+    }
+
     fn finish_block(
         &mut self,
+        activation: &mut Activation<'_, 'gc>,
         b: usize,
         succs: &[usize],
         entries: &[Option<State<'gc>>],
     ) -> Res<()> {
         let entry = |s: usize| entries[s].as_ref().ok_or(Unsupported);
-        match self.ops[self.blocks[b].end - 1] {
-            Op::IfTrue { .. } | Op::IfFalse { .. } => {
-                let negate = matches!(self.ops[self.blocks[b].end - 1], Op::IfFalse { .. });
+        let last = self.steps[self.blocks[b].end - 1];
+        match last {
+            Step::Guard { call } => {
+                let jump = self.code.len() - 1;
+                let st = self.st.clone();
+                self.regular_call(activation, call)?;
+                let end = self.block_at[&self.calls[call as usize].end];
+                self.enter(entry(end)?);
+                self.finish_stub(jump, end);
+                self.st = st;
+                self.enter(entry(succs[0])?);
+            }
+            Step::Return { .. } if !self.jumps(self.blocks[b].end - 1).0.is_empty() => {
+                self.settle_all()?;
+                self.enter(entry(succs[0])?);
+                self.jump_to(b, succs[0]);
+            }
+            Step::Op(Op::IfTrue { .. } | Op::IfFalse { .. }) => {
+                let negate = matches!(last, Step::Op(Op::IfFalse { .. }));
                 let jump = self.code.len() - 1;
                 self.enter(entry(succs[0])?);
-                let mut stub = self.code.split_off(jump + 1);
-                let target = if stub.is_empty() {
-                    succs[0]
-                } else {
-                    stub.push(Ins::Jmp { t: succs[0] as u32 });
-                    self.stubs.push(stub);
-                    self.blocks.len() + self.stubs.len() - 1
-                };
-                *self.code[jump].target().unwrap() = target as u32;
+                self.finish_stub(jump, succs[0]);
                 if negate {
                     self.code[jump].negate();
                 }
@@ -1559,7 +2074,7 @@ impl<'gc> Compiler<'_, 'gc> {
                     self.enter(entry(next)?);
                 }
             }
-            Op::LookupSwitch(_) => {
+            Step::Op(Op::LookupSwitch(_)) => {
                 for &s in succs {
                     let before = self.code.len();
                     self.enter(entry(s)?);
@@ -1568,11 +2083,11 @@ impl<'gc> Compiler<'_, 'gc> {
                     }
                 }
             }
-            Op::ReturnValue { .. } | Op::ReturnVoid { .. } | Op::Throw => {}
-            Op::Jump { .. } | Op::PopJump { .. } => {
+            Step::Op(Op::ReturnValue { .. } | Op::ReturnVoid { .. } | Op::Throw) => {}
+            Step::Op(Op::Jump { .. } | Op::PopJump { .. }) => {
                 self.settle_all()?;
                 self.enter(entry(succs[0])?);
-                self.emit(Ins::Jmp { t: succs[0] as u32 });
+                self.jump_to(b, succs[0]);
             }
             _ => {
                 // Falls through to the next block.
@@ -1585,21 +2100,38 @@ impl<'gc> Compiler<'_, 'gc> {
         }
         Ok(())
     }
-}
 
-/// The ops that an op can jump to, and whether it ends a block.
-fn jumps(op: &Op<'_>) -> (Vec<usize>, bool) {
-    match op {
-        Op::Jump { offset }
-        | Op::PopJump { offset }
-        | Op::IfTrue { offset }
-        | Op::IfFalse { offset } => (vec![*offset], true),
-        Op::LookupSwitch(switch) => {
-            let mut targets: Vec<_> = switch.case_offsets.iter().map(|t| t.get()).collect();
-            targets.push(switch.default_offset.get());
-            (targets, true)
+    /// The steps that a step can jump to, and whether it ends a block.
+    fn jumps(&self, i: usize) -> (Vec<usize>, bool) {
+        match self.steps[i] {
+            Step::Op(
+                Op::Jump { offset }
+                | Op::PopJump { offset }
+                | Op::IfTrue { offset }
+                | Op::IfFalse { offset },
+            ) => (vec![offset], true),
+            Step::Op(Op::LookupSwitch(switch)) => {
+                let targets = switch.case_offsets.iter().chain([&switch.default_offset]);
+                (targets.map(|t| self.step_of(t.get())).collect(), true)
+            }
+            Step::Op(Op::ReturnValue { .. } | Op::ReturnVoid { .. } | Op::Throw) => (vec![], true),
+            Step::Return { call, .. } => {
+                let end = self.calls[call as usize].end;
+                if end == i + 1 {
+                    (vec![], false)
+                } else {
+                    (vec![end], true)
+                }
+            }
+            // The regular call that this can fall back to continues at the end
+            // of the inlined one.
+            Step::Guard { call } => (vec![self.calls[call as usize].end], true),
+            _ => (vec![], false),
         }
-        Op::ReturnValue { .. } | Op::ReturnVoid { .. } | Op::Throw => (vec![], true),
-        _ => (vec![], false),
+    }
+
+    /// The first step that belongs to one of the method's own ops.
+    fn step_of(&self, op: usize) -> usize {
+        self.origins.partition_point(|o| (*o as usize) < op)
     }
 }

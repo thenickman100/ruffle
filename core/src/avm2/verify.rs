@@ -12,6 +12,7 @@ use crate::avm2::script::TranslationUnit;
 use crate::avm2::{Activation, Error, QName};
 use crate::string::AvmString;
 
+use gc_arena::lock::Lock;
 use gc_arena::{Collect, Gc};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -28,7 +29,7 @@ pub struct VerifiedMethodInfo<'gc> {
 
     pub exceptions: Vec<Exception<'gc>>,
 
-    pub regcode: Option<Box<RegCode<'gc>>>,
+    pub regcode: Lock<Option<Gc<'gc, RegCode<'gc>>>>,
 }
 
 #[derive(Collect)]
@@ -518,7 +519,8 @@ pub fn verify_method<'gc>(
 
     // Class and script initializers only run once, so don't translate those.
     let regcode = if new_exceptions.is_empty() && !method.is_interpreted() {
-        regcode::compile(activation, method, &verified_code).map(Box::new)
+        regcode::compile(activation, method, &verified_code, false)
+            .map(|regcode| Gc::new(activation.gc(), regcode))
     } else {
         None
     };
@@ -526,7 +528,7 @@ pub fn verify_method<'gc>(
     Ok(VerifiedMethodInfo {
         parsed_code: verified_code,
         exceptions: new_exceptions,
-        regcode,
+        regcode: Lock::new(regcode),
     })
 }
 

@@ -187,6 +187,12 @@ impl<'gc> VTable<'gc> {
         self.0.slot_table.len()
     }
 
+    pub fn is_const_slot(self, slot_id: usize) -> bool {
+        self.resolved_traits()
+            .iter()
+            .any(|(_, _, p)| matches!(p, Property::ConstSlot { slot_id: id } if *id == slot_id))
+    }
+
     pub fn slot_table(&self) -> &[SlotInfo<'gc>] {
         &self.0.slot_table
     }

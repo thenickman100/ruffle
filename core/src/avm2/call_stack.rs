@@ -27,6 +27,14 @@ impl<'gc> CallStack<'gc> {
         self.stack.pop();
     }
 
+    pub fn len(&self) -> usize {
+        self.stack.len()
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        self.stack.truncate(len);
+    }
+
     /// Returns a copy of this call stack, limited to its innermost frames.
     pub fn capture(&self) -> Self {
         let start = self.stack.len().saturating_sub(MAX_CAPTURED_FRAMES);

@@ -660,6 +660,11 @@ impl<'gc> Script<'gc> {
         self.0.globals.instance_class()
     }
 
+    /// Return the global scope for the script, if it was already initialized.
+    pub fn initialized_globals(self) -> Option<Object<'gc>> {
+        self.0.initialized.get().then_some(self.0.globals)
+    }
+
     /// Return the global scope for the script.
     ///
     /// If the script has not yet been initialized, this will initialize it on
