@@ -264,6 +264,7 @@ use crate::font::Font;
 pub trait TObject<'gc>: 'gc + Collect<'gc> + Debug + Into<Object<'gc>> + Clone + Copy {
     /// Get the base of this object.
     /// Any trait method implementations that were not overridden will forward the call to this instead.
+    #[inline(always)]
     fn gc_base(&self) -> Gc<'gc, ScriptObjectData<'gc>>;
 
     #[inline(always)]
@@ -698,6 +699,7 @@ pub trait TObject<'gc>: 'gc + Collect<'gc> + Debug + Into<Object<'gc>> + Clone +
 
     /// Get this object's vtable, if it has one.
     /// Every object with class should have a vtable
+    #[inline(always)]
     #[no_dynamic]
     fn vtable(&self) -> VTable<'gc> {
         let base = self.base();
@@ -705,6 +707,7 @@ pub trait TObject<'gc>: 'gc + Collect<'gc> + Debug + Into<Object<'gc>> + Clone +
     }
 
     /// Get this object's class's `Class`, if it has one.
+    #[inline(always)]
     #[no_dynamic]
     fn instance_class(&self) -> Class<'gc> {
         let base = self.base();

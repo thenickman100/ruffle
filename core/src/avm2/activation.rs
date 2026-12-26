@@ -139,6 +139,31 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         }
     }
 
+    /// An activation for calling a method that has register code, which means
+    /// that it was already verified.
+    #[inline(always)]
+    pub fn for_regcode(
+        caller: &'a mut Activation<'_, 'gc>,
+        method: Method<'gc>,
+        outer: ScopeChain<'gc>,
+        bound_superclass_object: Option<ClassObject<'gc>>,
+        stack: StackFrame<'a, 'gc>,
+    ) -> Self {
+        let caller_dxns = caller.default_xml_namespace;
+        let context = &mut *caller.context;
+        Self {
+            outer,
+            caller_domain: Some(outer.domain()),
+            caller_movie: Some(method.owner_movie()),
+            bound_superclass_object,
+            stack,
+            scope_depth: context.avm2.scope_stack.len(),
+            is_interpreter: method.is_interpreted(),
+            default_xml_namespace: caller_dxns.filter(|_| !method.sets_dxns()),
+            context,
+        }
+    }
+
     /// Like `from_nothing`, but with a specified domain.
     ///
     /// This should be used when you actually need to run AVM2 code, but
@@ -618,6 +643,12 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         self.timeout_check()?;
 
+        if let Some(regcode) = &verified_info.regcode
+            && regcode.accepts_scope(self, self.outer)
+        {
+            return self.run_regcode(method, opcodes, regcode, self.stack.data());
+        }
+
         let mut ip = 0;
 
         loop {
@@ -625,180 +656,6 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             ip += 1;
 
             let result = match op {
-                Op::PushDouble { value } => self.op_push_double(*value),
-                Op::PushFalse => self.op_push_false(),
-                Op::PushInt { value } => self.op_push_int(*value),
-                Op::PushNamespace { namespace } => self.op_push_namespace(*namespace),
-                Op::PushNull => self.op_push_null(),
-                Op::PushString { string } => self.op_push_string(*string),
-                Op::PushTrue => self.op_push_true(),
-                Op::PushUint { value } => self.op_push_uint(*value),
-                Op::PushUndefined => self.op_push_undefined(),
-                Op::Pop => self.op_pop(),
-                Op::Dup => self.op_dup(),
-                Op::GetLocal { index } => self.op_get_local(*index),
-                Op::SetLocal { index } => self.op_set_local(*index),
-                Op::StoreLocal { index } => self.op_store_local(*index),
-                Op::Kill { index } => self.op_kill(*index),
-                Op::Call { num_args } => self.op_call(*num_args),
-                Op::CallMethod {
-                    index,
-                    num_args,
-                    push_return_value,
-                } => self.op_call_method(*index, *num_args, *push_return_value),
-                Op::CallNative {
-                    method,
-                    num_args,
-                    push_return_value,
-                } => self.op_call_native(*method, *num_args, *push_return_value),
-                Op::CallProperty {
-                    multiname,
-                    num_args,
-                } => self.op_call_property(*multiname, *num_args),
-                Op::CallPropLex {
-                    multiname,
-                    num_args,
-                } => self.op_call_prop_lex(*multiname, *num_args),
-                Op::CallPropVoid {
-                    multiname,
-                    num_args,
-                } => self.op_call_prop_void(*multiname, *num_args),
-                Op::CallStatic { method, num_args } => self.op_call_static(*method, *num_args),
-                Op::CallSuper {
-                    multiname,
-                    num_args,
-                } => self.op_call_super(*multiname, *num_args),
-                Op::GetPropertyStatic { multiname } => self.op_get_property_static(*multiname),
-                Op::GetPropertyFast { multiname } => self.op_get_property_fast(*multiname),
-                Op::GetPropertySlow { multiname } => self.op_get_property_slow(*multiname),
-                Op::SetPropertyStatic { multiname } => self.op_set_property_static(*multiname),
-                Op::SetPropertyFast { multiname } => self.op_set_property_fast(*multiname),
-                Op::SetPropertySlow { multiname } => self.op_set_property_slow(*multiname),
-                Op::InitProperty { multiname } => self.op_init_property(*multiname),
-                Op::DeleteProperty { multiname } => self.op_delete_property(*multiname),
-                Op::GetSuper { multiname } => self.op_get_super(*multiname),
-                Op::SetSuper { multiname } => self.op_set_super(*multiname),
-                Op::In => self.op_in(),
-                Op::PushScope { .. } => self.op_push_scope(),
-                Op::NewCatch { index } => self.op_newcatch(method, *index),
-                Op::PushWith => self.op_push_with(),
-                Op::PopScope => self.op_pop_scope(),
-                Op::GetOuterScope { index } => self.op_get_outer_scope(*index),
-                Op::GetScopeObject { index } => self.op_get_scope_object(*index),
-                Op::FindDef { multiname } => self.op_find_def(*multiname),
-                Op::FindProperty { multiname } => self.op_find_property(*multiname),
-                Op::FindPropStrict { multiname } => self.op_find_prop_strict(*multiname),
-                Op::GetScriptGlobals { script } => self.op_get_script_globals(*script),
-                Op::GetDescendants { multiname } => self.op_get_descendants(*multiname),
-                Op::GetSlot { index } => self.op_get_slot(*index),
-                Op::SetSlot { index } => self.op_set_slot(*index),
-                Op::SetSlotCoerceI { index } => self.op_set_slot_coerce_i(*index),
-                Op::SetSlotNoCoerce { index } => self.op_set_slot_no_coerce(*index),
-                Op::SetGlobalSlot { index } => self.op_set_global_slot(*index),
-                Op::Construct { num_args } => self.op_construct(*num_args),
-                Op::ConstructProp {
-                    multiname,
-                    num_args,
-                } => self.op_construct_prop(*multiname, *num_args),
-                Op::ConstructSlot { index, num_args } => self.op_construct_slot(*index, *num_args),
-                Op::ConstructSuper { num_args } => self.op_construct_super(*num_args),
-                Op::NewActivation { activation_class } => self.op_new_activation(*activation_class),
-                Op::NewObject { num_args } => self.op_new_object(*num_args),
-                Op::NewFunction { method } => self.op_new_function(*method),
-                Op::NewClass { class } => self.op_new_class(*class),
-                Op::ApplyType { num_types } => self.op_apply_type(*num_types),
-                Op::NewArray { num_args } => self.op_new_array(*num_args),
-                Op::CoerceA => Ok(()),
-                Op::CoerceB => self.op_coerce_b(),
-                Op::CoerceD => self.op_coerce_d(),
-                Op::CoerceDSwapPop => self.op_coerce_d_swap_pop(),
-                Op::CoerceI => self.op_coerce_i(),
-                Op::CoerceISwapPop => self.op_coerce_i_swap_pop(),
-                Op::CoerceO => self.op_coerce_o(),
-                Op::CoerceS => self.op_coerce_s(),
-                Op::CoerceU => self.op_coerce_u(),
-                Op::CoerceUSwapPop => self.op_coerce_u_swap_pop(),
-                Op::ConvertO => self.op_convert_o(),
-                Op::ConvertS => self.op_convert_s(),
-                Op::Add { .. } => self.op_add(),
-                Op::AddI => self.op_add_i(),
-                Op::BitAnd => self.op_bitand(),
-                Op::BitNot => self.op_bitnot(),
-                Op::BitOr => self.op_bitor(),
-                Op::BitXor => self.op_bitxor(),
-                Op::DecLocal { index } => self.op_declocal(*index),
-                Op::DecLocalI { index } => self.op_declocal_i(*index),
-                Op::Decrement => self.op_decrement(),
-                Op::DecrementI => self.op_decrement_i(),
-                Op::Divide => self.op_divide(),
-                Op::IncLocal { index } => self.op_inclocal(*index),
-                Op::IncLocalI { index } => self.op_inclocal_i(*index),
-                Op::Increment => self.op_increment(),
-                Op::IncrementI => self.op_increment_i(),
-                Op::LShift => self.op_lshift(),
-                Op::Modulo => self.op_modulo(),
-                Op::Multiply => self.op_multiply(),
-                Op::MultiplyI => self.op_multiply_i(),
-                Op::Negate => self.op_negate(),
-                Op::NegateI => self.op_negate_i(),
-                Op::RShift => self.op_rshift(),
-                Op::Subtract { .. } => self.op_subtract(),
-                Op::SubtractI => self.op_subtract_i(),
-                Op::Swap => self.op_swap(),
-                Op::URShift => self.op_urshift(),
-                Op::StrictEquals => self.op_strict_equals(),
-                Op::Equals => self.op_equals(),
-                Op::GreaterEquals => self.op_greater_equals(),
-                Op::GreaterThan => self.op_greater_than(),
-                Op::LessEquals => self.op_less_equals(),
-                Op::LessThan => self.op_less_than(),
-                Op::Nop => Ok(()),
-                Op::Not => self.op_not(),
-                Op::HasNext => self.op_has_next(),
-                Op::HasNext2 {
-                    object_register,
-                    index_register,
-                } => self.op_has_next_2(*object_register, *index_register),
-                Op::NextName => self.op_next_name(),
-                Op::NextValue => self.op_next_value(),
-                Op::IsType { class } => self.op_is_type(*class),
-                Op::IsTypeLate => self.op_is_type_late(),
-                Op::AsType { class } => self.op_as_type(*class),
-                Op::AsTypeLate => self.op_as_type_late(),
-                Op::InstanceOf => self.op_instance_of(),
-                Op::Debug {
-                    is_local_register,
-                    register_name,
-                    register,
-                } => self.op_debug(*is_local_register, *register_name, *register),
-                Op::DebugFile { file_name } => self.op_debug_file(*file_name),
-                Op::DebugLine { line_num } => self.op_debug_line(*line_num),
-                Op::Bkpt => self.op_bkpt(),
-                Op::BkptLine { line_num } => self.op_bkpt_line(*line_num),
-                Op::Timestamp => self.op_timestamp(),
-                Op::TypeOf => self.op_type_of(),
-                Op::Dxns { string } => self.op_dxns(*string),
-                Op::DxnsLate => self.op_dxns_late(),
-                Op::EscXAttr => self.op_esc_xattr(),
-                Op::EscXElem => self.op_esc_elem(),
-                Op::Coerce { class } => self.op_coerce(*class),
-                Op::CoerceSwapPop { class } => self.op_coerce_swap_pop(*class),
-                Op::CheckFilter => self.op_check_filter(),
-                Op::Si8 => self.op_si8(),
-                Op::Si16 => self.op_si16(),
-                Op::Si32 => self.op_si32(),
-                Op::Sf32 => self.op_sf32(),
-                Op::Sf64 => self.op_sf64(),
-                Op::Li8 => self.op_li8(),
-                Op::Li16 => self.op_li16(),
-                Op::Li32 => self.op_li32(),
-                Op::Lf32 => self.op_lf32(),
-                Op::Lf64 => self.op_lf64(),
-                Op::Sxi1 => self.op_sxi1(),
-                Op::Sxi8 => self.op_sxi8(),
-                Op::Sxi16 => self.op_sxi16(),
-                Op::Throw => self.op_throw(),
-
                 // Branch ops
                 Op::Jump { offset } => {
                     self.timeout_check()?;
@@ -852,12 +709,215 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 Op::ReturnVoid { return_type } => {
                     return Ok(self.return_void(*return_type));
                 }
+
+                op => self.run_plain_op(method, op),
             };
 
             if let Err(error) = result {
                 ip = self.handle_err(method, ip, error)?;
             }
         }
+    }
+
+    /// Runs an op that isn't a jump or a return.
+    #[inline(always)]
+    fn run_plain_op(&mut self, method: Method<'gc>, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        match op {
+            Op::PushDouble { value } => self.op_push_double(*value),
+            Op::PushFalse => self.op_push_false(),
+            Op::PushInt { value } => self.op_push_int(*value),
+            Op::PushNamespace { namespace } => self.op_push_namespace(*namespace),
+            Op::PushNull => self.op_push_null(),
+            Op::PushString { string } => self.op_push_string(*string),
+            Op::PushTrue => self.op_push_true(),
+            Op::PushUint { value } => self.op_push_uint(*value),
+            Op::PushUndefined => self.op_push_undefined(),
+            Op::Pop => self.op_pop(),
+            Op::Dup => self.op_dup(),
+            Op::GetLocal { index } => self.op_get_local(*index),
+            Op::SetLocal { index } => self.op_set_local(*index),
+            Op::StoreLocal { index } => self.op_store_local(*index),
+            Op::Kill { index } => self.op_kill(*index),
+            Op::Call { num_args } => self.op_call(*num_args),
+            Op::CallMethod {
+                index,
+                num_args,
+                push_return_value,
+            } => self.op_call_method(*index, *num_args, *push_return_value),
+            Op::CallNative {
+                method,
+                num_args,
+                push_return_value,
+                ..
+            } => self.op_call_native(*method, *num_args, *push_return_value),
+            Op::CallProperty {
+                multiname,
+                num_args,
+            } => self.op_call_property(*multiname, *num_args),
+            Op::CallPropLex {
+                multiname,
+                num_args,
+            } => self.op_call_prop_lex(*multiname, *num_args),
+            Op::CallPropVoid {
+                multiname,
+                num_args,
+            } => self.op_call_prop_void(*multiname, *num_args),
+            Op::CallStatic { method, num_args } => self.op_call_static(*method, *num_args),
+            Op::CallSuper {
+                multiname,
+                num_args,
+            } => self.op_call_super(*multiname, *num_args),
+            Op::GetPropertyStatic { multiname } => self.op_get_property_static(*multiname),
+            Op::GetPropertyFast { multiname } => self.op_get_property_fast(*multiname),
+            Op::GetPropertySlow { multiname } => self.op_get_property_slow(*multiname),
+            Op::SetPropertyStatic { multiname } => self.op_set_property_static(*multiname),
+            Op::SetPropertyFast { multiname } => self.op_set_property_fast(*multiname),
+            Op::SetPropertySlow { multiname } => self.op_set_property_slow(*multiname),
+            Op::InitProperty { multiname } => self.op_init_property(*multiname),
+            Op::DeleteProperty { multiname } => self.op_delete_property(*multiname),
+            Op::GetSuper { multiname } => self.op_get_super(*multiname),
+            Op::SetSuper { multiname } => self.op_set_super(*multiname),
+            Op::In => self.op_in(),
+            Op::PushScope { .. } => self.op_push_scope(),
+            Op::NewCatch { index } => self.op_newcatch(method, *index),
+            Op::PushWith => self.op_push_with(),
+            Op::PopScope => self.op_pop_scope(),
+            Op::GetOuterScope { index } => self.op_get_outer_scope(*index),
+            Op::GetScopeObject { index } => self.op_get_scope_object(*index),
+            Op::FindDef { multiname } => self.op_find_def(*multiname),
+            Op::FindProperty { multiname } => self.op_find_property(*multiname),
+            Op::FindPropStrict { multiname } => self.op_find_prop_strict(*multiname),
+            Op::GetScriptGlobals { script } => self.op_get_script_globals(*script),
+            Op::GetDescendants { multiname } => self.op_get_descendants(*multiname),
+            Op::GetSlot { index } => self.op_get_slot(*index),
+            Op::SetSlot { index } => self.op_set_slot(*index),
+            Op::SetSlotCoerceI { index } => self.op_set_slot_coerce_i(*index),
+            Op::SetSlotNoCoerce { index } => self.op_set_slot_no_coerce(*index),
+            Op::SetGlobalSlot { index } => self.op_set_global_slot(*index),
+            Op::Construct { num_args } => self.op_construct(*num_args),
+            Op::ConstructProp {
+                multiname,
+                num_args,
+            } => self.op_construct_prop(*multiname, *num_args),
+            Op::ConstructSlot { index, num_args } => self.op_construct_slot(*index, *num_args),
+            Op::ConstructSuper { num_args } => self.op_construct_super(*num_args),
+            Op::NewActivation { activation_class } => self.op_new_activation(*activation_class),
+            Op::NewObject { num_args } => self.op_new_object(*num_args),
+            Op::NewFunction { method } => self.op_new_function(*method),
+            Op::NewClass { class } => self.op_new_class(*class),
+            Op::ApplyType { num_types } => self.op_apply_type(*num_types),
+            Op::NewArray { num_args } => self.op_new_array(*num_args),
+            Op::CoerceA => Ok(()),
+            Op::CoerceB => self.op_coerce_b(),
+            Op::CoerceD => self.op_coerce_d(),
+            Op::CoerceDSwapPop => self.op_coerce_d_swap_pop(),
+            Op::CoerceI => self.op_coerce_i(),
+            Op::CoerceISwapPop => self.op_coerce_i_swap_pop(),
+            Op::CoerceO => self.op_coerce_o(),
+            Op::CoerceS => self.op_coerce_s(),
+            Op::CoerceU => self.op_coerce_u(),
+            Op::CoerceUSwapPop => self.op_coerce_u_swap_pop(),
+            Op::ConvertO => self.op_convert_o(),
+            Op::ConvertS => self.op_convert_s(),
+            Op::Add { .. } => self.op_add(),
+            Op::AddI => self.op_add_i(),
+            Op::BitAnd => self.op_bitand(),
+            Op::BitNot => self.op_bitnot(),
+            Op::BitOr => self.op_bitor(),
+            Op::BitXor => self.op_bitxor(),
+            Op::DecLocal { index } => self.op_declocal(*index),
+            Op::DecLocalI { index } => self.op_declocal_i(*index),
+            Op::Decrement => self.op_decrement(),
+            Op::DecrementI => self.op_decrement_i(),
+            Op::Divide => self.op_divide(),
+            Op::IncLocal { index } => self.op_inclocal(*index),
+            Op::IncLocalI { index } => self.op_inclocal_i(*index),
+            Op::Increment => self.op_increment(),
+            Op::IncrementI => self.op_increment_i(),
+            Op::LShift => self.op_lshift(),
+            Op::Modulo => self.op_modulo(),
+            Op::Multiply => self.op_multiply(),
+            Op::MultiplyI => self.op_multiply_i(),
+            Op::Negate => self.op_negate(),
+            Op::NegateI => self.op_negate_i(),
+            Op::RShift => self.op_rshift(),
+            Op::Subtract { .. } => self.op_subtract(),
+            Op::SubtractI => self.op_subtract_i(),
+            Op::Swap => self.op_swap(),
+            Op::URShift => self.op_urshift(),
+            Op::StrictEquals => self.op_strict_equals(),
+            Op::Equals => self.op_equals(),
+            Op::GreaterEquals => self.op_greater_equals(),
+            Op::GreaterThan => self.op_greater_than(),
+            Op::LessEquals => self.op_less_equals(),
+            Op::LessThan => self.op_less_than(),
+            Op::Nop => Ok(()),
+            Op::Not => self.op_not(),
+            Op::HasNext => self.op_has_next(),
+            Op::HasNext2 {
+                object_register,
+                index_register,
+            } => self.op_has_next_2(*object_register, *index_register),
+            Op::NextName => self.op_next_name(),
+            Op::NextValue => self.op_next_value(),
+            Op::IsType { class } => self.op_is_type(*class),
+            Op::IsTypeLate => self.op_is_type_late(),
+            Op::AsType { class } => self.op_as_type(*class),
+            Op::AsTypeLate => self.op_as_type_late(),
+            Op::InstanceOf => self.op_instance_of(),
+            Op::Debug {
+                is_local_register,
+                register_name,
+                register,
+            } => self.op_debug(*is_local_register, *register_name, *register),
+            Op::DebugFile { file_name } => self.op_debug_file(*file_name),
+            Op::DebugLine { line_num } => self.op_debug_line(*line_num),
+            Op::Bkpt => self.op_bkpt(),
+            Op::BkptLine { line_num } => self.op_bkpt_line(*line_num),
+            Op::Timestamp => self.op_timestamp(),
+            Op::TypeOf => self.op_type_of(),
+            Op::Dxns { string } => self.op_dxns(*string),
+            Op::DxnsLate => self.op_dxns_late(),
+            Op::EscXAttr => self.op_esc_xattr(),
+            Op::EscXElem => self.op_esc_elem(),
+            Op::Coerce { class } => self.op_coerce(*class),
+            Op::CoerceSwapPop { class } => self.op_coerce_swap_pop(*class),
+            Op::CheckFilter => self.op_check_filter(),
+            Op::Si8 => self.op_si8(),
+            Op::Si16 => self.op_si16(),
+            Op::Si32 => self.op_si32(),
+            Op::Sf32 => self.op_sf32(),
+            Op::Sf64 => self.op_sf64(),
+            Op::Li8 => self.op_li8(),
+            Op::Li16 => self.op_li16(),
+            Op::Li32 => self.op_li32(),
+            Op::Lf32 => self.op_lf32(),
+            Op::Lf64 => self.op_lf64(),
+            Op::Sxi1 => self.op_sxi1(),
+            Op::Sxi8 => self.op_sxi8(),
+            Op::Sxi16 => self.op_sxi16(),
+            Op::Throw => self.op_throw(),
+            Op::Jump { .. }
+            | Op::IfTrue { .. }
+            | Op::IfFalse { .. }
+            | Op::PopJump { .. }
+            | Op::LookupSwitch(_)
+            | Op::ReturnValue { .. }
+            | Op::ReturnVoid { .. } => unreachable!("Not a plain op"),
+        }
+    }
+
+    /// Runs an op that isn't a jump or a return, with the given number of values
+    /// on the stack frame.
+    #[inline(never)]
+    pub fn run_op_at(
+        &mut self,
+        method: Method<'gc>,
+        op: &Op<'gc>,
+        stack_pointer: usize,
+    ) -> Result<(), Error<'gc>> {
+        self.stack.set_stack_pointer(stack_pointer);
+        self.run_plain_op(method, op)
     }
 
     /// If a local exception handler exists for the error, use it to handle
@@ -909,7 +969,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     }
 
     #[inline(always)]
-    fn timeout_check(&mut self) -> Result<(), Error<'gc>> {
+    pub fn timeout_check(&mut self) -> Result<(), Error<'gc>> {
         *self.context.actions_since_timeout_check += 1;
         if *self.context.actions_since_timeout_check >= 10000 {
             *self.context.actions_since_timeout_check = 0;

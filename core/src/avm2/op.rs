@@ -2,6 +2,7 @@ use crate::avm2::class::Class;
 use crate::avm2::method::{Method, NativeMethodImpl};
 use crate::avm2::multiname::Multiname;
 use crate::avm2::namespace::Namespace;
+use crate::avm2::regcode::Kind;
 use crate::avm2::script::Script;
 use crate::string::AvmAtom;
 
@@ -45,6 +46,7 @@ pub enum Op<'gc> {
         method: NativeMethodImpl,
         num_args: u32,
         push_return_value: bool,
+        return_kind: Kind,
     },
     CallProperty {
         multiname: Gc<'gc, Multiname<'gc>>,

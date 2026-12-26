@@ -196,8 +196,15 @@ pub fn enum_trait_object(args: TokenStream, item: TokenStream) -> TokenStream {
                     })
                 };
 
+                let attrs = method.attrs.clone();
+                if method.default.is_none() {
+                    // This only applies to the enum's implementation, as required
+                    // methods have no body to inline.
+                    method.attrs.retain(|attr| !attr.path().is_ident("inline"));
+                }
+
                 ImplItem::Fn(ImplItemFn {
-                    attrs: method.attrs.clone(),
+                    attrs,
                     vis: Visibility::Inherited,
                     modifiers: syn::FnModifiers::default(),
                     sig: method.sig.clone(),

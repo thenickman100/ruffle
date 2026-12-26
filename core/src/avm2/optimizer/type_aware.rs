@@ -8,6 +8,7 @@ use crate::avm2::multiname::Multiname;
 use crate::avm2::op::Op;
 use crate::avm2::optimizer::blocks::assemble_blocks;
 use crate::avm2::property::Property;
+use crate::avm2::regcode::Kind;
 use crate::avm2::verify::Exception;
 use crate::avm2::vtable::VTable;
 use crate::avm2::{Activation, Class, Error};
@@ -2253,6 +2254,7 @@ fn maybe_optimize_static_call<'gc>(
                 method: *native_method,
                 num_args: passed_args.len() as u32,
                 push_return_value,
+                return_kind: Kind::of(speculated_method.resolved_return_type()),
             };
         }
     }

@@ -308,6 +308,22 @@ pub fn exec<'gc>(
             native_method(&mut activation, receiver, args)
         }
         MethodKind::Bytecode { .. } => {
+            if let Some(regcode) = method.regcode()
+                && regcode.accepts(activation, scope, user_arguments.len())
+            {
+                if let Some(bound_class) = method.bound_class() {
+                    assert!(receiver.is_of_type(bound_class));
+                }
+                return activation.call_regcode(
+                    method,
+                    regcode,
+                    scope,
+                    receiver,
+                    bound_superclass,
+                    user_arguments,
+                );
+            }
+
             if method.body().is_none() {
                 return Err(make_error_1001(activation, method));
             }

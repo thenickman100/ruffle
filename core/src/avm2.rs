@@ -61,6 +61,7 @@ mod parameters;
 pub mod property;
 mod property_map;
 mod qname;
+mod regcode;
 mod regexp;
 mod scope;
 pub mod script;

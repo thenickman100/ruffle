@@ -7,6 +7,7 @@ use crate::avm2::error::{
 };
 use crate::avm2::method::Method;
 use crate::avm2::op::{LookupSwitch, Op};
+use crate::avm2::regcode::{self, RegCode};
 use crate::avm2::script::TranslationUnit;
 use crate::avm2::{Activation, Error, QName};
 use crate::string::AvmString;
@@ -26,6 +27,8 @@ pub struct VerifiedMethodInfo<'gc> {
     pub parsed_code: Vec<Op<'gc>>,
 
     pub exceptions: Vec<Exception<'gc>>,
+
+    pub regcode: Option<Box<RegCode<'gc>>>,
 }
 
 #[derive(Collect)]
@@ -513,9 +516,17 @@ pub fn verify_method<'gc>(
         jump_targets,
     )?;
 
+    // Class and script initializers only run once, so don't translate those.
+    let regcode = if new_exceptions.is_empty() && !method.is_interpreted() {
+        regcode::compile(activation, method, &verified_code).map(Box::new)
+    } else {
+        None
+    };
+
     Ok(VerifiedMethodInfo {
         parsed_code: verified_code,
         exceptions: new_exceptions,
+        regcode,
     })
 }
 

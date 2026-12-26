@@ -281,6 +281,16 @@ impl<'gc> ScriptObjectWrapper<'gc> {
         slots_write[id].unlock().set(value);
     }
 
+    /// Set a slot to a value that isn't garbage-collected.
+    #[inline(always)]
+    pub fn set_slot_primitive(self, id: usize, value: Value<'gc>) {
+        assert!(!matches!(value, Value::String(_) | Value::Object(_)));
+
+        // SAFETY: The value doesn't contain a `Gc`, so there's no need for a
+        // write barrier.
+        unsafe { self.0.slots[id].as_cell() }.set(value);
+    }
+
     pub fn has_own_dynamic_property(self, name: &Multiname<'gc>) -> bool {
         if name.valid_dynamic_name()
             && let Some(name) = name.local_name()

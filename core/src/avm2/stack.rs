@@ -115,6 +115,10 @@ impl<'a, 'gc> StackFrame<'a, 'gc> {
         }
     }
 
+    pub fn data(&self) -> &'a [Cell<Value<'gc>>] {
+        self.data
+    }
+
     /// Push a value onto the operand stack.
     #[inline(always)]
     pub fn push(&self, value: Value<'gc>) {

@@ -8,6 +8,7 @@ use crate::avm2::error::{
 };
 use crate::avm2::function::FunctionArgs;
 use crate::avm2::object::{ClassObject, FunctionObject};
+use crate::avm2::regcode::RegCode;
 use crate::avm2::script::TranslationUnit;
 use crate::avm2::value::{Value, ValueKey, abc_default_value};
 use crate::avm2::verify::VerifiedMethodInfo;
@@ -317,6 +318,15 @@ impl<'gc> Method<'gc> {
         match &self.0.method_kind {
             MethodKind::Bytecode { verified_info } => verified_info.get().unwrap(),
             _ => panic!("get_verified_info should be called on a bytecode method"),
+        }
+    }
+
+    /// The register code for this method, if it was already verified and can be
+    /// run that way.
+    pub fn regcode(&self) -> Option<&RegCode<'gc>> {
+        match &self.0.method_kind {
+            MethodKind::Bytecode { verified_info } => verified_info.get()?.regcode.as_deref(),
+            MethodKind::Native { .. } => None,
         }
     }
 
