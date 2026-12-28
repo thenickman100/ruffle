@@ -3099,6 +3099,10 @@ impl PlayerBuilder {
 
         // Finalize configuration and load the movie.
         let mut player_lock = player.lock().unwrap();
+        // Sweep less per frame, as sweeping millions of live objects isn't free.
+        let mut pacing = gc_arena::metrics::Pacing::DEFAULT;
+        pacing.keep_factor = 0.2;
+        player_lock.gc_arena.borrow().metrics().set_pacing(pacing);
 
         #[cfg(feature = "default_font")]
         if self.default_font {
