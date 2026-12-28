@@ -32,6 +32,8 @@ use ruffle_macros::istr;
 use std::cell::Cell;
 use swf::avm2::types::MethodFlags as AbcMethodFlags;
 
+pub mod regcode;
+
 /// Represents a single activation of a given AVM2 function or keyframe.
 pub struct Activation<'a, 'gc: 'a> {
     /// The number of locals this method uses.
@@ -627,13 +629,22 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     pub fn run_actions(&mut self, method: Method<'gc>) -> Result<Value<'gc>, Error<'gc>> {
         // The method must be verified at this point
 
-        let verified_info = method.get_verified_info();
-        let opcodes = verified_info.parsed_code.as_slice();
-
         self.timeout_check()?;
 
-        let mut ip = 0;
+        match self.try_regcode(method) {
+            Some(result) => result,
+            None => self.run_ops(method, &method.get_verified_info().parsed_code, 0, false),
+        }
+    }
 
+    /// Runs the ops from `ip` on, or only that one.
+    fn run_ops(
+        &mut self,
+        method: Method<'gc>,
+        opcodes: &[Op<'gc>],
+        mut ip: usize,
+        only_one: bool,
+    ) -> Result<Value<'gc>, Error<'gc>> {
         loop {
             let op = &opcodes[ip];
             ip += 1;
@@ -664,6 +675,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                     method,
                     num_args,
                     push_return_value,
+                    ..
                 } => self.op_call_native(*method, *num_args, *push_return_value),
                 Op::CallProperty {
                     multiname,
@@ -864,12 +876,15 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                     }
                 }
                 Op::ReturnVoid { return_type } => {
-                    return Ok(self.return_void(*return_type));
+                    return Ok(Self::return_void(*return_type));
                 }
             };
 
             if let Err(error) = result {
                 ip = self.handle_err(method, ip, error)?;
+            }
+            if only_one {
+                return Ok(Value::Undefined);
             }
         }
     }
@@ -1192,7 +1207,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         }
     }
 
-    fn return_void(&mut self, return_type: Option<Class<'gc>>) -> Value<'gc> {
+    fn return_void(return_type: Option<Class<'gc>>) -> Value<'gc> {
         // Manual coerce_to_type
 
         if let Some(return_type) = return_type {

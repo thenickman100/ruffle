@@ -50,6 +50,7 @@ impl<'gc> Stack<'gc> {
             .body()
             .expect("Cannot execute non-native method without body");
         let frame_size = body.max_stack as usize + body.num_locals as usize;
+        let frame_size = method.regcode().map_or(frame_size, |rc| rc.frame_size());
 
         self.get_frame(frame_size)
     }
@@ -113,6 +114,10 @@ impl<'a, 'gc> StackFrame<'a, 'gc> {
             data,
             stack_pointer: Cell::new(0),
         }
+    }
+
+    pub fn data(&self) -> &'a [Cell<Value<'gc>>] {
+        self.data
     }
 
     /// Push a value onto the operand stack.

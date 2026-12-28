@@ -2,6 +2,7 @@
 
 use crate::avm2::Multiname;
 use crate::avm2::activation::Activation;
+use crate::avm2::activation::regcode::RegCode;
 use crate::avm2::class::Class;
 use crate::avm2::error::{
     Error, Error1014Type, make_error_1014, make_error_1027, make_error_1079, make_error_1107,
@@ -15,7 +16,7 @@ use crate::string::AvmString;
 use crate::tag_utils::SwfMovie;
 use gc_arena::barrier::{Write, unlock};
 use gc_arena::lock::OnceLock;
-use gc_arena::{Collect, Gc};
+use gc_arena::{Collect, Gc, Mutation};
 use std::borrow::Cow;
 use std::rc::Rc;
 use swf::avm2::types::{
@@ -310,6 +311,29 @@ impl<'gc> Method<'gc> {
             MethodKind::Bytecode { verified_info } => verified_info.get().unwrap(),
             _ => panic!("get_verified_info should be called on a bytecode method"),
         }
+    }
+
+    /// The register code for this method, if it was already verified and can be
+    /// run that way.
+    pub fn regcode(self) -> Option<&'gc RegCode<'gc>> {
+        match &self.0.method_kind {
+            MethodKind::Bytecode { verified_info } => {
+                verified_info.get()?.regcode.get().map(Gc::as_ref)
+            }
+            MethodKind::Native { .. } => None,
+        }
+    }
+
+    /// Replaces the register code. Calls that are in progress keep using what
+    /// they started with.
+    pub fn set_regcode(self, mc: &Mutation<'gc>, regcode: RegCode<'gc>) -> &'gc RegCode<'gc> {
+        let regcode = Gc::new(mc, regcode);
+        Gc::write(mc, self.0);
+
+        // SAFETY: We just triggered a write barrier on the Gc.
+        let slot = unsafe { Write::assume(&self.get_verified_info().regcode) };
+        slot.unlock().set(Some(regcode));
+        Gc::as_ref(regcode)
     }
 
     /// Resolve the classes used in this method's signature and return type.

@@ -13,7 +13,7 @@ use crate::avm2::function::{FunctionArgs, exec};
 use crate::avm2::method::{Method, MethodAssociation, NativeMethodImpl};
 use crate::avm2::object::function_object::FunctionObject;
 use crate::avm2::object::script_object::ScriptObjectData;
-use crate::avm2::object::{Object, ScriptObject, TObject};
+use crate::avm2::object::{Object, ScriptObject, TObject, scriptobject_allocator};
 use crate::avm2::property::Property;
 use crate::avm2::scope::{Scope, ScopeChain};
 use crate::avm2::value::Value;
@@ -781,6 +781,13 @@ impl<'gc> ClassObject<'gc> {
 
     fn instance_allocator(self) -> AllocatorFn {
         self.inner_class_definition().instance_allocator().0
+    }
+
+    /// Whether instances are regular objects, without a native constructor.
+    pub fn has_plain_instances(self) -> bool {
+        let plain: AllocatorFn = scriptobject_allocator;
+        self.custom_constructor().is_none()
+            && std::ptr::fn_addr_eq(self.instance_allocator(), plain)
     }
 
     fn custom_constructor(self) -> Option<CustomConstructorFn> {

@@ -1,3 +1,4 @@
+use crate::avm2::activation::regcode::Kind;
 use crate::avm2::error::{
     make_error_1013, make_error_1017, make_error_1018, make_error_1019, make_error_1023,
     make_error_1024, make_error_1026, make_error_1030, make_error_1031, make_error_1035,
@@ -2257,6 +2258,7 @@ fn maybe_optimize_static_call<'gc>(
                 method: *native_method,
                 num_args: passed_args.len() as u32,
                 push_return_value,
+                return_kind: Kind::of(speculated_method.resolved_return_type()),
             };
         }
     }

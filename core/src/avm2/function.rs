@@ -312,6 +312,12 @@ pub fn exec<'gc>(
             result
         }
         MethodKind::Bytecode { .. } => {
+            if let Some(result) =
+                activation.call_regcode(method, scope, receiver, bound_superclass, user_arguments)
+            {
+                return result;
+            }
+
             if method.body().is_none() {
                 return Err(make_error_1001(activation, method));
             }

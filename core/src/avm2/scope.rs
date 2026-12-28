@@ -129,6 +129,11 @@ impl<'gc> ScopeChain<'gc> {
         self.scopes.unwrap()[index]
     }
 
+    #[inline]
+    pub fn ptr_eq(self, other: Self) -> bool {
+        self.scopes.map(Gc::as_ptr) == other.scopes.map(Gc::as_ptr)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.scopes.map(|scopes| scopes.is_empty()).unwrap_or(true)
     }
