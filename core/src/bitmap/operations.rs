@@ -20,6 +20,7 @@ use ruffle_render::transform::Transform;
 use std::cell::{Ref, RefMut};
 use swf::{BlendMode, ColorTransform, Fixed8, Rectangle, Twips};
 
+mod blur_on_cpu;
 mod copy_on_cpu;
 
 /// AVM1 and AVM2 have a shared set of operations they can perform on BitmapDatas.
@@ -1248,6 +1249,15 @@ pub fn apply_filter<'gc>(
     // Once it is fixed, this check should be removed or replaced by
     // "if after including size adjustment the size is still 0, return".
     if source_size.0 == 0 || source_size.1 == 0 {
+        return;
+    }
+
+    if let Filter::BlurFilter(filter) = &filter
+        && source.ptr_eq(target)
+        && (source_point, dest_point) == ((0, 0), (0, 0))
+        && source_size == (target.width(), target.height())
+        && blur_on_cpu::blur_on_cpu(context.gc(), context.renderer, target, filter)
+    {
         return;
     }
 
