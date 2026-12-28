@@ -40,7 +40,6 @@ pub struct PixelBenderWgpuShader {
     int_parameters_buffer: wgpu::Buffer,
     int_parameters_buffer_size: u64,
     zeroed_out_of_range_mode: wgpu::Buffer,
-    staging_belt: RefCell<StagingBelt>,
 }
 
 impl PixelBenderWgpuShader {
@@ -255,8 +254,6 @@ impl PixelBenderWgpuShader {
             int_parameters_buffer,
             int_parameters_buffer_size: shaders.int_parameters_buffer_size,
             zeroed_out_of_range_mode,
-            // FIXME - come up with a good chunk size
-            staging_belt: RefCell::new(StagingBelt::new(descriptors.device.clone(), 8)),
         }
     }
 }
@@ -363,7 +360,8 @@ pub(super) fn run_pixelbender_shader_impl(
     source: &FilterSource,
 ) -> Result<(), BitmapError> {
     let compiled_shader = &as_cache_holder(&shader);
-    let mut staging_belt = compiled_shader.staging_belt.borrow_mut();
+    // FIXME - come up with a good chunk size
+    let mut staging_belt = StagingBelt::new(descriptors.device.clone(), 8);
 
     let mut arguments = arguments.to_vec();
 
