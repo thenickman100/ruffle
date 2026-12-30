@@ -1,10 +1,9 @@
 use crate::backend::RenderTargetMode;
 use crate::buffer_pool::{AlwaysCompatible, PoolEntry, TexturePool};
 use crate::descriptors::Descriptors;
-use crate::globals::Globals;
 use crate::utils::run_copy_pipeline;
+use ruffle_render::bitmap::PixelRegion;
 use std::cell::OnceCell;
-use std::sync::Arc;
 
 #[derive(Debug)]
 pub struct ResolveBuffer {
@@ -56,7 +55,6 @@ impl ResolveBuffer {
 #[derive(Debug)]
 pub struct FrameBuffer {
     texture: PoolOrArcTexture,
-    size: wgpu::Extent3d,
 }
 
 #[derive(Debug, PartialEq)]
@@ -97,17 +95,15 @@ impl FrameBuffer {
 
         Self {
             texture: PoolOrArcTexture::Pool(texture),
-            size,
         }
     }
 
-    pub fn new_manual(texture: wgpu::Texture, size: wgpu::Extent3d) -> Self {
+    pub fn new_manual(texture: wgpu::Texture) -> Self {
         Self {
             texture: PoolOrArcTexture::Manual((
                 texture.clone(),
                 texture.create_view(&Default::default()),
             )),
-            size,
         }
     }
 
@@ -127,10 +123,6 @@ impl FrameBuffer {
 
     pub fn take_texture(self) -> PoolOrArcTexture {
         self.texture
-    }
-
-    pub fn size(&self) -> wgpu::Extent3d {
-        self.size
     }
 }
 
@@ -189,17 +181,25 @@ impl StencilBuffer {
     }
 }
 
+pub fn region_size(region: PixelRegion) -> wgpu::Extent3d {
+    wgpu::Extent3d {
+        width: region.width(),
+        height: region.height(),
+        depth_or_array_layers: 1,
+    }
+}
+
 pub struct CommandTarget {
     frame_buffer: FrameBuffer,
-    blend_buffer: OnceCell<BlendBuffer>,
     resolve_buffer: Option<ResolveBuffer>,
     depth: OnceCell<StencilBuffer>,
-    globals: Arc<Globals>,
     size: wgpu::Extent3d,
     format: wgpu::TextureFormat,
     sample_count: u32,
     color_needs_clear: OnceCell<bool>,
     render_target_mode: RenderTargetMode,
+    /// The position of this target on the surface.
+    pub origin: (u32, u32),
 }
 
 impl CommandTarget {
@@ -212,8 +212,6 @@ impl CommandTarget {
         render_target_mode: RenderTargetMode,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Self {
-        let globals = pool.get_globals(descriptors, size.width, size.height);
-
         let mut make_pooled_frame_buffer = || {
             FrameBuffer::new(
                 descriptors,
@@ -240,10 +238,7 @@ impl CommandTarget {
                         Some(ResolveBuffer::new_manual(texture.clone())),
                     )
                 } else {
-                    (
-                        FrameBuffer::new_manual(texture.clone(), texture.size()),
-                        None,
-                    )
+                    (FrameBuffer::new_manual(texture.clone()), None)
                 }
             } else if sample_count > 1 {
                 (
@@ -296,15 +291,14 @@ impl CommandTarget {
 
         Self {
             frame_buffer,
-            blend_buffer: OnceCell::new(),
             resolve_buffer,
             depth: OnceCell::new(),
-            globals,
             size,
             format,
             sample_count,
             color_needs_clear: OnceCell::new(),
             render_target_mode,
+            origin: (0, 0),
         }
     }
 
@@ -335,10 +329,6 @@ impl CommandTarget {
         self.resolve_buffer
             .map(|b| b.take_texture())
             .unwrap_or_else(|| self.frame_buffer.take_texture())
-    }
-
-    pub fn globals(&self) -> &Globals {
-        &self.globals
     }
 
     pub fn color_attachments(&self) -> Option<wgpu::RenderPassColorAttachment<'_>> {
@@ -386,23 +376,24 @@ impl CommandTarget {
         })
     }
 
-    pub fn update_blend_buffer(
+    /// Copies a region of the surface to a new buffer.
+    pub fn copy_to_blend_buffer(
         &self,
+        region: PixelRegion,
         descriptors: &Descriptors,
         pool: &mut TexturePool,
         encoder: &mut wgpu::CommandEncoder,
-    ) -> &BlendBuffer {
-        let blend_buffer = self.blend_buffer.get_or_init(|| {
-            BlendBuffer::new(
-                descriptors,
-                self.size,
-                self.format,
-                wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::COPY_SRC,
-                pool,
-            )
-        });
+    ) -> BlendBuffer {
+        let size = region_size(region);
+        let blend_buffer = BlendBuffer::new(
+            descriptors,
+            size,
+            self.format,
+            wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            pool,
+        );
         self.ensure_cleared(encoder);
         encoder.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
@@ -412,7 +403,11 @@ impl CommandTarget {
                     .map(|b| b.texture())
                     .unwrap_or_else(|| self.frame_buffer.texture()),
                 mip_level: 0,
-                origin: Default::default(),
+                origin: wgpu::Origin3d {
+                    x: region.x_min - self.origin.0,
+                    y: region.y_min - self.origin.1,
+                    z: 0,
+                },
                 aspect: Default::default(),
             },
             wgpu::TexelCopyTextureInfo {
@@ -421,7 +416,7 @@ impl CommandTarget {
                 origin: Default::default(),
                 aspect: Default::default(),
             },
-            self.frame_buffer.size(),
+            size,
         );
         blend_buffer
     }

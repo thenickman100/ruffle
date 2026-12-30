@@ -11,13 +11,13 @@ use crate::surface::target::{CommandTarget, PoolOrArcTexture};
 use crate::{Descriptors, PosUvVertex, as_texture};
 use ruffle_render::backend::ShapeHandle;
 use ruffle_render::bitmap::{BitmapHandle, PixelRegion, PixelSnapping};
-use ruffle_render::commands::{CommandHandler, CommandList, RenderBlendMode};
+use ruffle_render::commands::{Command, CommandHandler, CommandList, RenderBlendMode};
 use ruffle_render::lines::{emulate_line, emulate_line_rect};
 use ruffle_render::matrix::Matrix;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::transform::Transform;
 use std::mem;
-use swf::{BlendMode, Color, ColorTransform, Twips};
+use swf::{BlendMode, Color, ColorTransform, Rectangle, Twips};
 use wgpu::Backend;
 use wgpu_profiler::Scope;
 
@@ -26,6 +26,66 @@ pub enum LayerRef<'a> {
     None,
     Current,
     Parent(&'a CommandTarget),
+}
+
+/// The area that the commands draw to, or `None` if it's not known.
+fn command_bounds(commands: &CommandList) -> Option<Rectangle<Twips>> {
+    let mut bounds = Rectangle::default();
+    for command in &commands.commands {
+        let command_bounds = match command {
+            Command::RenderBitmap {
+                transform, region, ..
+            } => transform_flat(transform, pixel_rect(region.width(), region.height()))?,
+            Command::RenderShape { shape, transform } => {
+                transform_flat(transform, as_mesh(shape).bounds)?
+            }
+            Command::DrawRect { matrix, .. }
+            | Command::DrawLine { matrix, .. }
+            | Command::DrawLineRect { matrix, .. } => *matrix * pixel_rect(1, 1),
+            Command::Blend(commands, _) => command_bounds(commands)?,
+            Command::RenderStage3D { .. } | Command::RenderAlphaMask { .. } => return None,
+            Command::PushMask
+            | Command::ActivateMask
+            | Command::DeactivateMask
+            | Command::PopMask => continue,
+        };
+        bounds = bounds.union(&command_bounds);
+    }
+    Some(bounds)
+}
+
+fn pixel_rect(width: u32, height: u32) -> Rectangle<Twips> {
+    Rectangle {
+        x_min: Twips::ZERO,
+        x_max: Twips::from_pixels(width.into()),
+        y_min: Twips::ZERO,
+        y_max: Twips::from_pixels(height.into()),
+    }
+}
+
+/// Transforms a rectangle, or returns `None` if the transform is in 3D.
+fn transform_flat(transform: &Transform, rect: Rectangle<Twips>) -> Option<Rectangle<Twips>> {
+    let flat = Transform {
+        matrix: transform.matrix,
+        color_transform: transform.color_transform,
+        ..Default::default()
+    };
+    (*transform == flat).then(|| transform.matrix * rect)
+}
+
+/// The part of `region` that `bounds` touches, enlarged so that textures get reused.
+fn clip_bounds(bounds: Rectangle<Twips>, region: PixelRegion) -> PixelRegion {
+    const GRID: f64 = 64.0;
+    // Leaves some room for pixel snapping and hairlines.
+    const MARGIN: f64 = 2.0;
+    let min = |v: Twips| (((v.to_pixels() - MARGIN) / GRID).floor() * GRID) as u32;
+    let max = |v: Twips| (((v.to_pixels() + MARGIN) / GRID).ceil() * GRID) as u32;
+    PixelRegion {
+        x_min: min(bounds.x_min).max(region.x_min),
+        y_min: min(bounds.y_min).max(region.y_min),
+        x_max: max(bounds.x_max).min(region.x_max),
+        y_max: max(bounds.y_max).min(region.y_max),
+    }
 }
 
 /// Replaces every blend with a RenderBitmap, with the subcommands rendered out to a temporary texture
@@ -41,6 +101,7 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
     quality: StageQuality,
     width: u32,
     height: u32,
+    region: PixelRegion,
     nearest_layer: LayerRef,
     texture_pool: &'encoder mut TexturePool,
 ) -> Vec<Chunk> {
@@ -53,6 +114,7 @@ pub fn chunk_blends<'encoder, 'global: 'encoder>(
         quality,
         width,
         height,
+        region,
         nearest_layer,
         texture_pool,
     )
@@ -64,6 +126,7 @@ struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
     quality: StageQuality,
     width: u32,
     height: u32,
+    region: PixelRegion,
     nearest_layer: LayerRef<'encoder>,
     meshes: &'encoder Vec<Mesh>,
     staging_belt: &'encoder mut wgpu::util::StagingBelt,
@@ -90,6 +153,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         quality: StageQuality,
         width: u32,
         height: u32,
+        region: PixelRegion,
         nearest_layer: LayerRef<'encoder>,
         texture_pool: &'encoder mut TexturePool,
     ) -> Self {
@@ -105,6 +169,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             quality,
             width,
             height,
+            region,
             nearest_layer,
             meshes,
             staging_belt,
@@ -206,13 +271,24 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
 
 impl CommandHandler for WgpuCommandHandler<'_, '_> {
     fn blend(&mut self, commands: CommandList, blend_mode: RenderBlendMode) {
-        let surface = Surface::new(
+        // Nothing changes where nothing is drawn, except with shaders.
+        let bounds = match blend_mode {
+            RenderBlendMode::Builtin(_) => command_bounds(&commands),
+            RenderBlendMode::Shader(_) => None,
+        };
+        let region = bounds.map_or(self.region, |bounds| clip_bounds(bounds, self.region));
+        if region.is_empty() {
+            return;
+        }
+
+        let mut surface = Surface::new(
             self.descriptors,
             self.quality,
             self.width,
             self.height,
             wgpu::TextureFormat::Rgba8Unorm,
         );
+        surface.region = region;
         let target_layer = if let RenderBlendMode::Builtin(BlendMode::Layer) = &blend_mode {
             LayerRef::Current
         } else {
@@ -247,12 +323,14 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
 
         match blend_type {
             BlendType::Trivial(blend_mode) => {
-                let transform = Transform {
+                let mut transform = Transform {
                     matrix: Matrix::scale(target.width() as f32, target.height() as f32),
                     tz: 0.0,
                     color_transform: Default::default(),
                     perspective_projection: None,
                 };
+                transform.matrix.tx = Twips::from_pixels(region.x_min.into());
+                transform.matrix.ty = Twips::from_pixels(region.y_min.into());
                 let texture = target.take_color_texture();
                 let bind_group =
                     self.descriptors
@@ -306,6 +384,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                     texture: target.take_color_texture(),
                     blend_mode: chunk_blend_mode,
                     needs_stencil: self.mask_state.count > 0,
+                    region,
                 });
                 self.needs_stencil = self.mask_state.count > 0;
             }
@@ -551,13 +630,14 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
     }
 
     fn render_alpha_mask(&mut self, maskee_commands: CommandList, mask_commands: CommandList) {
-        let surface = Surface::new(
+        let mut surface = Surface::new(
             self.descriptors,
             self.quality,
             self.width,
             self.height,
             wgpu::TextureFormat::Rgba8Unorm,
         );
+        surface.region = self.region;
 
         let maskee = surface.draw_commands(
             RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
@@ -571,7 +651,12 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             self.texture_pool,
         );
         maskee.ensure_cleared(self.draw_encoder);
-        let matrix = Matrix::scale(maskee.width() as f32, maskee.height() as f32);
+        let matrix = Matrix::create_box(
+            maskee.width() as f32,
+            maskee.height() as f32,
+            Twips::from_pixels(self.region.x_min.into()),
+            Twips::from_pixels(self.region.y_min.into()),
+        );
         let maskee = maskee.take_color_texture();
 
         let mask = surface.draw_commands(

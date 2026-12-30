@@ -34,7 +34,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use swf::Color;
+use swf::{Color, Point, Rectangle, Twips};
 use tracing::instrument;
 use wgpu::SubmissionIndex;
 use wgpu_profiler::{GpuProfiler, GpuProfilerSettings};
@@ -312,6 +312,14 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             ));
         }
 
+        let mut bounds = Rectangle::default();
+        for vertex in lyon_mesh.draws.iter().flat_map(|draw| &draw.vertices) {
+            bounds = bounds.encompass(Point::new(
+                Twips::from_pixels(vertex.x.into()),
+                Twips::from_pixels(vertex.y.into()),
+            ));
+        }
+
         for draw in lyon_mesh.draws {
             let draw_id = draws.len();
             if let Some(draw) = PendingDraw::new(
@@ -353,6 +361,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             draws,
             vertex_buffer,
             index_buffer,
+            bounds,
         }
     }
 
@@ -669,7 +678,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
         self.active_frame
             .submit_for_target(&self.descriptors, &self.target, frame_output);
-        self.offscreen_texture_pool = TexturePool::new();
+        self.texture_pool.drop_unused();
+        self.offscreen_texture_pool.drop_unused();
         self.profiler
             .end_frame()
             .expect("Frame should end successfully");

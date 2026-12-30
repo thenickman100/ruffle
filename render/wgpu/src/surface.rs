@@ -17,11 +17,12 @@ use crate::utils::run_copy_pipeline;
 use crate::utils::supported_sample_count;
 use crate::{Descriptors, Pipelines};
 use chunk::{Chunk, CommandRenderer};
+use ruffle_render::bitmap::PixelRegion;
 use ruffle_render::commands::CommandList;
 use ruffle_render::pixel_bender_support::{ImageInputTexture, PixelBenderShaderArgument};
 use ruffle_render::quality::StageQuality;
 use std::sync::Arc;
-use target::CommandTarget;
+use target::{CommandTarget, region_size};
 use tracing::instrument;
 use wgpu_profiler::Scope;
 
@@ -31,6 +32,8 @@ use chunk::ChunkBlendMode;
 #[derive(Debug)]
 pub struct Surface {
     size: wgpu::Extent3d,
+    /// The part of the surface to draw. Targets only have the size of this.
+    region: PixelRegion,
     quality: StageQuality,
     sample_count: u32,
     pipelines: Arc<Pipelines>,
@@ -59,6 +62,7 @@ impl Surface {
         let pipelines = descriptors.pipelines(sample_count, frame_buffer_format);
         Self {
             size,
+            region: PixelRegion::for_whole_size(width, height),
             quality,
             sample_count,
             pipelines,
@@ -117,15 +121,17 @@ impl Surface {
         nearest_layer: LayerRef<'encoder>,
         texture_pool: &'encoder mut TexturePool,
     ) -> CommandTarget {
-        let target = CommandTarget::new(
+        let globals = texture_pool.get_globals(descriptors, self.size.width, self.size.height);
+        let mut target = CommandTarget::new(
             descriptors,
             texture_pool,
-            self.size,
+            region_size(self.region),
             self.format,
             self.sample_count,
             render_target_mode,
             draw_encoder,
         );
+        target.origin = (self.region.x_min, self.region.y_min);
 
         let mut mask_state = MaskState::empty();
         let chunks = chunk_blends(
@@ -136,8 +142,9 @@ impl Surface {
             draw_encoder,
             meshes,
             self.quality,
-            target.width(),
-            target.height(),
+            self.size.width,
+            self.size.height,
+            self.region,
             match nearest_layer {
                 LayerRef::Current => LayerRef::Parent(&target),
                 layer => layer,
@@ -177,7 +184,15 @@ impl Surface {
                             ..Default::default()
                         },
                     );
-                    render_pass.set_bind_group(0, target.globals().bind_group(), &[]);
+                    render_pass.set_bind_group(0, globals.bind_group(), &[]);
+                    render_pass.set_viewport(
+                        -(self.region.x_min as f32),
+                        -(self.region.y_min as f32),
+                        self.size.width as f32,
+                        self.size.height as f32,
+                        0.0,
+                        1.0,
+                    );
                     render_pass.set_bind_group(1, &chunk_buffers.bind_group, &[]);
                     let mut renderer = CommandRenderer::new(
                         &self.pipelines,
@@ -194,10 +209,15 @@ impl Surface {
                     texture,
                     blend_mode: ChunkBlendMode::Shader(shader),
                     needs_stencil,
+                    region,
                 } => {
                     assert!(!needs_stencil, "Shader blend mode not implemented in masks");
-                    let parent_blend_buffer =
-                        target.update_blend_buffer(descriptors, texture_pool, draw_encoder);
+                    let parent_blend_buffer = target.copy_to_blend_buffer(
+                        region,
+                        descriptors,
+                        texture_pool,
+                        draw_encoder,
+                    );
                     run_pixelbender_shader_impl(
                         descriptors,
                         shader,
@@ -230,6 +250,7 @@ impl Surface {
                     texture,
                     blend_mode: ChunkBlendMode::Complex(blend_mode),
                     needs_stencil,
+                    region,
                 } => {
                     let parent = match blend_mode {
                         ComplexBlend::Alpha | ComplexBlend::Erase => {
@@ -245,8 +266,12 @@ impl Surface {
                         _ => &target,
                     };
 
-                    let parent_blend_buffer =
-                        parent.update_blend_buffer(descriptors, texture_pool, draw_encoder);
+                    let parent_blend_buffer = parent.copy_to_blend_buffer(
+                        region,
+                        descriptors,
+                        texture_pool,
+                        draw_encoder,
+                    );
 
                     let blend_bind_group =
                         descriptors
@@ -305,7 +330,15 @@ impl Surface {
                             },
                             ..Default::default()
                         });
-                    render_pass.set_bind_group(0, target.globals().bind_group(), &[]);
+                    render_pass.set_bind_group(0, globals.bind_group(), &[]);
+                    render_pass.set_viewport(
+                        (region.x_min - self.region.x_min) as f32,
+                        (region.y_min - self.region.y_min) as f32,
+                        region.width() as f32,
+                        region.height() as f32,
+                        0.0,
+                        1.0,
+                    );
 
                     if needs_stencil {
                         mask_state.apply_stencil_reference(&mut render_pass);

@@ -1,6 +1,6 @@
 use crate::descriptors::Descriptors;
 use crate::globals::Globals;
-use fnv::FnvHashMap;
+use fnv::{FnvHashMap, FnvHashSet};
 use std::fmt::{Debug, Formatter};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, Weak};
@@ -12,6 +12,7 @@ type Constructor<Type, Description> = Box<dyn Fn(&Descriptors, &Description) -> 
 pub struct TexturePool {
     pools: FnvHashMap<TextureKey, BufferPool<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>>,
     globals_cache: FnvHashMap<GlobalsKey, Arc<Globals>>,
+    used: FnvHashSet<TextureKey>,
 }
 
 impl TexturePool {
@@ -33,6 +34,7 @@ impl TexturePool {
             format,
             sample_count,
         };
+        self.used.insert(key);
         let pool = self.pools.entry(key).or_insert_with(|| {
             let label = if cfg!(feature = "render_debug_labels") {
                 use std::sync::atomic::{AtomicU32, Ordering};
@@ -58,6 +60,13 @@ impl TexturePool {
             }))
         });
         pool.take(descriptors, AlwaysCompatible)
+    }
+
+    /// Drops everything of a size that wasn't used since the last call.
+    pub fn drop_unused(&mut self) {
+        self.pools.retain(|key, _| self.used.contains(key));
+        self.used.clear();
+        self.globals_cache.clear();
     }
 
     pub fn get_globals(
