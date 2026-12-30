@@ -4,7 +4,7 @@
 //! the insertion order of properties, which is necessary for accurate
 //! enumeration order.
 
-use crate::string::{AvmString, WStr, utils as string_utils};
+use crate::string::{AvmString, WStr, utils::swf_hash_ignore_case};
 use fnv::FnvBuildHasher;
 use gc_arena::Collect;
 use indexmap::{Equivalent, IndexMap};
@@ -22,17 +22,18 @@ impl<'gc, V> PropertyMap<'gc, V> {
         Self(FnvIndexMap::default())
     }
 
-    pub fn contains_key<T: AsRef<WStr>>(&self, key: T, case_sensitive: bool) -> bool {
+    pub fn contains_key(&self, key: AvmString<'gc>, case_sensitive: bool) -> bool {
         if case_sensitive {
-            self.0.contains_key(&CaseSensitive(key.as_ref()))
+            self.0.contains_key(&CaseSensitive(key))
         } else {
-            self.0.contains_key(&CaseInsensitive(key.as_ref()))
+            self.0
+                .contains_key(&CaseInsensitive(&key, key.hash_ignore_case()))
         }
     }
 
     pub fn entry<'a>(&'a mut self, key: AvmString<'gc>, case_sensitive: bool) -> Entry<'gc, 'a, V> {
         if case_sensitive {
-            match self.0.get_index_of(&CaseSensitive(key.as_ref())) {
+            match self.0.get_index_of(&CaseSensitive(key)) {
                 Some(index) => Entry::Occupied(OccupiedEntry {
                     map: &mut self.0,
                     index,
@@ -43,7 +44,10 @@ impl<'gc, V> PropertyMap<'gc, V> {
                 }),
             }
         } else {
-            match self.0.get_index_of(&CaseInsensitive(key.as_ref())) {
+            match self
+                .0
+                .get_index_of(&CaseInsensitive(&key, key.hash_ignore_case()))
+            {
                 Some(index) => Entry::Occupied(OccupiedEntry {
                     map: &mut self.0,
                     index,
@@ -57,20 +61,26 @@ impl<'gc, V> PropertyMap<'gc, V> {
     }
 
     /// Gets the value for the specified property.
-    pub fn get<T: AsRef<WStr>>(&self, key: T, case_sensitive: bool) -> Option<&V> {
+    pub fn get(&self, key: AvmString<'gc>, case_sensitive: bool) -> Option<&V> {
         if case_sensitive {
-            self.0.get(&CaseSensitive(key.as_ref()))
+            self.0.get(&CaseSensitive(key))
         } else {
-            self.0.get(&CaseInsensitive(key.as_ref()))
+            self.0.get(&CaseInsensitive(&key, key.hash_ignore_case()))
         }
     }
 
+    /// Like a case insensitive `get`, for strings that aren't an `AvmString`.
+    pub fn get_ignore_case(&self, key: &WStr) -> Option<&V> {
+        self.0.get(&CaseInsensitive(key, swf_hash_ignore_case(key)))
+    }
+
     /// Gets a mutable reference to the value for the specified property.
-    pub fn get_mut<T: AsRef<WStr>>(&mut self, key: T, case_sensitive: bool) -> Option<&mut V> {
+    pub fn get_mut(&mut self, key: AvmString<'gc>, case_sensitive: bool) -> Option<&mut V> {
         if case_sensitive {
-            self.0.get_mut(&CaseSensitive(key.as_ref()))
+            self.0.get_mut(&CaseSensitive(key))
         } else {
-            self.0.get_mut(&CaseInsensitive(key.as_ref()))
+            self.0
+                .get_mut(&CaseInsensitive(&key, key.hash_ignore_case()))
         }
     }
 
@@ -99,12 +109,13 @@ impl<'gc, V> PropertyMap<'gc, V> {
         self.0.iter_mut().rev().map(|(k, v)| (k.0, v))
     }
 
-    pub fn remove<T: AsRef<WStr>>(&mut self, key: T, case_sensitive: bool) -> Option<V> {
+    pub fn remove(&mut self, key: AvmString<'gc>, case_sensitive: bool) -> Option<V> {
         // Note that we must use shift_remove to maintain order in case this object is enumerated.
         if case_sensitive {
-            self.0.shift_remove(&CaseSensitive(key.as_ref()))
+            self.0.shift_remove(&CaseSensitive(key))
         } else {
-            self.0.shift_remove(&CaseInsensitive(key.as_ref()))
+            self.0
+                .shift_remove(&CaseInsensitive(&key, key.hash_ignore_case()))
         }
     }
 }
@@ -149,32 +160,32 @@ impl<V> VacantEntry<'_, '_, V> {
     }
 }
 
-/// Wraps a str-like type, causing the hash map to use a case insensitive hash and equality.
-struct CaseInsensitive<T>(T);
+/// Wraps a string and its hash, causing the hash map to use a case insensitive hash and equality.
+struct CaseInsensitive<'a>(&'a WStr, u32);
 
-impl Hash for CaseInsensitive<&WStr> {
+impl Hash for CaseInsensitive<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        swf_hash_string_ignore_case(self.0, state);
+        state.write_u32(self.1);
     }
 }
 
-impl<'gc> Equivalent<PropertyName<'gc>> for CaseInsensitive<&WStr> {
+impl<'gc> Equivalent<PropertyName<'gc>> for CaseInsensitive<'_> {
     fn equivalent(&self, key: &PropertyName<'gc>) -> bool {
         key.0.eq_ignore_case(self.0)
     }
 }
 
-/// Wraps an str-like type, causing the property map to use a case insensitive hash lookup,
+/// Wraps a string, causing the property map to use a case insensitive hash lookup,
 /// but case sensitive equality.
-struct CaseSensitive<T>(T);
+struct CaseSensitive<'gc>(AvmString<'gc>);
 
-impl Hash for CaseSensitive<&WStr> {
+impl Hash for CaseSensitive<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        swf_hash_string_ignore_case(self.0, state);
+        state.write_u32(self.0.hash_ignore_case());
     }
 }
 
-impl<'gc> Equivalent<PropertyName<'gc>> for CaseSensitive<&WStr> {
+impl<'gc> Equivalent<PropertyName<'gc>> for CaseSensitive<'gc> {
     fn equivalent(&self, key: &PropertyName<'gc>) -> bool {
         key.0 == self.0
     }
@@ -191,12 +202,6 @@ struct PropertyName<'gc>(AvmString<'gc>);
 
 impl Hash for PropertyName<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        swf_hash_string_ignore_case(self.0.as_ref(), state);
+        state.write_u32(self.0.hash_ignore_case());
     }
-}
-
-fn swf_hash_string_ignore_case<H: Hasher>(s: &WStr, state: &mut H) {
-    s.iter()
-        .for_each(|c| string_utils::swf_to_lowercase(c).hash(state));
-    state.write_u8(0xff);
 }

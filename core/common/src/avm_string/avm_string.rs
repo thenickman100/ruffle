@@ -59,6 +59,12 @@ impl<'gc> AvmString<'gc> {
         Gc::as_ref(self.0).as_wstr()
     }
 
+    /// The cached result of `swf_hash_ignore_case` for this string.
+    #[inline]
+    pub fn hash_ignore_case(&self) -> u32 {
+        self.0.hash_ignore_case()
+    }
+
     pub fn as_interned(&self) -> Option<AvmAtom<'gc>> {
         if self.0.is_interned() {
             Some(AvmAtom(self.0))

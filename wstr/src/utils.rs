@@ -1,7 +1,7 @@
 //! Utilities for operating on strings in SWF files.
 
-use super::Units;
 use super::tables::{LOWERCASE_TABLE, UPPERCASE_TABLE};
+use super::{Units, WStr};
 use alloc::vec::Vec;
 
 fn is_surrogate_pair_at(us: &[u16], pos: usize) -> bool {
@@ -95,6 +95,14 @@ pub fn swf_to_lowercase(c: u16) -> u16 {
         Ok(i) => LOWERCASE_TABLE[i].1,
         Err(_) => c,
     }
+}
+
+/// A non-zero hash that's the same for strings that only differ in case.
+pub fn swf_hash_ignore_case(s: &WStr) -> u32 {
+    let hash = s.iter().fold(0u32, |hash, c| {
+        (hash.rotate_left(5) ^ u32::from(swf_to_lowercase(c))).wrapping_mul(0x9E37_79B9)
+    });
+    hash | 1
 }
 
 /// Maps a UCS2 code unit to its uppercase variant according to the Flash Player.

@@ -449,23 +449,7 @@ pub fn search_prototype<'gc>(
             return Err(Error::PrototypeRecursionLimit);
         }
 
-        if let Some(result) = p.call_getter(name, this.into(), activation).transpose() {
-            match result {
-                Err(Error::PropertyRecursionLimit) => {
-                    // Flash falls back to local resolution for compatibility
-                    // with SWF<7.
-                }
-                // TODO Should we propagate all errors here?
-                Err(e @ Error::ThrownValue(_)) => return Err(e),
-                Err(e @ Error::FunctionRecursionLimit(_)) => return Err(e),
-                _ => {
-                    let value = result.unwrap_or(Value::Undefined);
-                    return Ok(Some((value, depth)));
-                }
-            };
-        }
-
-        if let Some(value) = p.get_local_stored(name, activation) {
+        if let Some(value) = p.get_local(name, this.into(), activation)? {
             return Ok(Some((value, depth)));
         }
 

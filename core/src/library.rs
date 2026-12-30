@@ -179,7 +179,7 @@ impl<'gc> MovieLibrary<'gc> {
     }
 
     pub fn character_by_export_name(&self, name: &WStr) -> Option<(CharacterId, Character<'gc>)> {
-        if let Some(id) = self.export_characters.get(name, false)
+        if let Some(id) = self.export_characters.get_ignore_case(name)
             && let Some(character) = self.characters.get(id)
         {
             return Some((*id, *character));

@@ -421,6 +421,33 @@ impl<'gc> Object<'gc> {
         }
     }
 
+    /// Gets a property of this object, by calling its getter if there's one.
+    pub(super) fn get_local(
+        self,
+        name: AvmString<'gc>,
+        this: Value<'gc>,
+        activation: &mut Activation<'_, 'gc>,
+    ) -> Result<Option<Value<'gc>>, Error<'gc>> {
+        if let Some(property) = self
+            .0
+            .borrow()
+            .properties
+            .get(name, activation.is_case_sensitive())
+            && !property.is_virtual()
+            && property.allow_swf_version(activation.swf_version())
+        {
+            return Ok(Some(property.data()));
+        }
+        match self.call_getter(name, this, activation) {
+            // Flash falls back to local resolution for compatibility with SWF<7.
+            Ok(None) | Err(Error::PropertyRecursionLimit) => {
+                Ok(self.get_local_stored(name, activation))
+            }
+            Err(e @ (Error::ThrownValue(_) | Error::FunctionRecursionLimit(_))) => Err(e),
+            result => Ok(Some(result.ok().flatten().unwrap_or(Value::Undefined))),
+        }
+    }
+
     /// Call a property setter defined on this object.
     ///
     /// Returns the value returned by the setter if the setter was present and

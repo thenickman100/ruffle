@@ -1,4 +1,5 @@
 use gc_arena::{Collect, Gc};
+use ruffle_wstr::utils::swf_hash_ignore_case;
 use ruffle_wstr::{WStr, WString, panic_on_invalid_length, ptr as wptr, wstr_impl_traits};
 use std::cell::Cell;
 use std::ops::Deref;
@@ -28,6 +29,9 @@ pub struct AvmStringRepr<'gc> {
     // len <= chars_used <= capacity.
     chars_used: Cell<u32>,
 
+    // The cached result of `hash_ignore_case`, or 0 if it wasn't needed yet.
+    hash: Cell<u32>,
+
     // If Some, the string is Dependent. The owner is assumed to be non-dynamic.
     owner: Option<Gc<'gc, Self>>,
 }
@@ -41,6 +45,7 @@ impl<'gc> AvmStringRepr<'gc> {
             meta,
             capacity,
             chars_used: Cell::new(meta.len32()),
+            hash: Cell::new(0),
             owner: None,
         }
     }
@@ -70,6 +75,7 @@ impl<'gc> AvmStringRepr<'gc> {
             // SAFETY: `&WStr` references always have valid metadata
             meta: unsafe { wptr::WStrMetadata::of(wstr) },
             chars_used: Cell::new(0),
+            hash: Cell::new(0),
             capacity: Cell::new(wptr::WStrMetadata::new32(0, interned)),
         }
     }
@@ -164,6 +170,15 @@ impl<'gc> AvmStringRepr<'gc> {
     pub fn as_wstr(&self) -> &WStr {
         // SAFETY: we own a `WString`.
         unsafe { &*wptr::from_raw_parts(self.ptr, self.meta) }
+    }
+
+    /// See [`swf_hash_ignore_case`].
+    #[inline]
+    pub fn hash_ignore_case(&self) -> u32 {
+        if self.hash.get() == 0 {
+            self.hash.set(swf_hash_ignore_case(self));
+        }
+        self.hash.get()
     }
 
     pub fn is_interned(&self) -> bool {

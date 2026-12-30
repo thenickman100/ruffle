@@ -85,6 +85,21 @@ impl<'a> Reader<'a> {
         Ok((opcode, length))
     }
 
+    /// Reads the next action if it's a push, without allocating space for its values.
+    /// Returns whether it was one.
+    #[inline]
+    pub fn try_read_push(&mut self, push: impl FnMut(Value<'a>)) -> Result<bool, Avm1ParseError> {
+        if self.input.first() != Some(&(OpCode::Push as u8)) {
+            return Ok(false);
+        }
+        let error = |source| Avm1ParseError::new(Some(OpCode::Push as u8), source);
+        let (_, length) = self.read_opcode_and_length().map_err(error)?;
+        let start = self.input;
+        self.read_push(length, push).map_err(error)?;
+        self.input = &start[length.min(start.len())..];
+        Ok(true)
+    }
+
     /// Reads an action with the given opcode.
     /// `length` is an in-out parameter and will be modified in the case of instructions
     /// that contain sub-blocks of code, such as `DefineFunction`.
@@ -163,7 +178,11 @@ impl<'a> Reader<'a> {
                 OpCode::Play => Action::Play,
                 OpCode::Pop => Action::Pop,
                 OpCode::PreviousFrame => Action::PreviousFrame,
-                OpCode::Push => Action::Push(self.read_push(*length)?),
+                OpCode::Push => {
+                    let mut values = Vec::with_capacity(4);
+                    self.read_push(*length, |value| values.push(value))?;
+                    Action::Push(Push { values })
+                }
                 OpCode::PushDuplicate => Action::PushDuplicate,
                 OpCode::RandomNumber => Action::RandomNumber,
                 OpCode::RemoveSprite => Action::RemoveSprite,
@@ -312,10 +331,9 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn read_push(&mut self, length: usize) -> Result<Push<'a>> {
+    fn read_push(&mut self, length: usize, mut push: impl FnMut(Value<'a>)) -> Result<()> {
         // TODO: Verify correct version for complex types.
         let end_pos = (self.input.as_ptr() as usize + length) as *const u8;
-        let mut values = Vec::with_capacity(4);
         while self.input.as_ptr() < end_pos {
             let value = match self.read_u8()? {
                 0 => Value::Str(self.read_str()?),
@@ -338,9 +356,9 @@ impl<'a> Reader<'a> {
                     continue;
                 }
             };
-            values.push(value);
+            push(value);
         }
-        Ok(Push { values })
+        Ok(())
     }
 
     fn read_set_target(&mut self) -> Result<SetTarget<'a>> {

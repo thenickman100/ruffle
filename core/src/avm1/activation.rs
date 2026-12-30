@@ -541,6 +541,9 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             //Executing beyond the end of a function constitutes an implicit return.
             Ok(FrameControl::Return(ReturnType::Implicit))
         } else {
+            if reader.try_read_push(|value| self.action_push(value))? {
+                return Ok(FrameControl::Continue);
+            }
             let action = reader.read_action()?;
 
             match action {
@@ -609,7 +612,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 Action::Play => self.action_play(),
                 Action::Pop => self.action_pop(),
                 Action::PreviousFrame => self.action_prev_frame(),
-                Action::Push(action) => self.action_push(action),
+                Action::Push(_) => unreachable!("Handled by `try_read_push`"),
                 Action::PushDuplicate => self.action_push_duplicate(),
                 Action::RandomNumber => self.action_random_number(),
                 Action::RemoveSprite => self.action_remove_sprite(),
@@ -1879,35 +1882,32 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         Ok(FrameControl::Continue)
     }
 
-    fn action_push(&mut self, action: Push) -> Result<FrameControl<'gc>, Error<'gc>> {
-        for value in action.values {
-            use swf::avm1::types::Value as SwfValue;
-            let value = match value {
-                SwfValue::Undefined => Value::Undefined,
-                SwfValue::Null => Value::Null,
-                SwfValue::Bool(v) => v.into(),
-                SwfValue::Int(v) => v.into(),
-                SwfValue::Float(v) => v.into(),
-                SwfValue::Double(v) => v.into(),
-                SwfValue::Str(v) => AvmString::new(self.gc(), v.decode(self.encoding())).into(),
-                SwfValue::Register(v) => self.current_register(v),
-                SwfValue::ConstantPool(i) => {
-                    if let Some(value) = self.constant_pool().get(i as usize) {
-                        *value
-                    } else {
-                        avm_warn!(
-                            self,
-                            "ActionPush: Constant pool index {} out of range (len = {})",
-                            i,
-                            self.constant_pool().len()
-                        );
-                        Value::Undefined
-                    }
+    fn action_push(&mut self, value: swf::avm1::types::Value<'_>) {
+        use swf::avm1::types::Value as SwfValue;
+        let value = match value {
+            SwfValue::Undefined => Value::Undefined,
+            SwfValue::Null => Value::Null,
+            SwfValue::Bool(v) => v.into(),
+            SwfValue::Int(v) => v.into(),
+            SwfValue::Float(v) => v.into(),
+            SwfValue::Double(v) => v.into(),
+            SwfValue::Str(v) => AvmString::new(self.gc(), v.decode(self.encoding())).into(),
+            SwfValue::Register(v) => self.current_register(v),
+            SwfValue::ConstantPool(i) => {
+                if let Some(value) = self.constant_pool().get(i as usize) {
+                    *value
+                } else {
+                    avm_warn!(
+                        self,
+                        "ActionPush: Constant pool index {} out of range (len = {})",
+                        i,
+                        self.constant_pool().len()
+                    );
+                    Value::Undefined
                 }
-            };
-            self.stack_push(value); // Needs to handle MovieClipReferences, in case pushing a register
-        }
-        Ok(FrameControl::Continue)
+            }
+        };
+        self.stack_push(value); // Needs to handle MovieClipReferences, in case pushing a register
     }
 
     fn action_push_duplicate(&mut self) -> Result<FrameControl<'gc>, Error<'gc>> {
